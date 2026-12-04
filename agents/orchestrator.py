@@ -170,7 +170,10 @@ async def post_turn(session_id: str, user_id: str,
     await _extract_and_save_from_llm(user_id, user_message, reply)
 
 
-async def run_orchestrator(graph, session_id: str, user_message: str, *, checkout_interrupt_id: str | None = None) -> dict:
+async def run_orchestrator(
+    graph, session_id: str, user_message: str, *,
+    checkout_interrupt_id: str | None = None, checkout_action: str | None = None,
+) -> dict:
     """
     session_id doubles as the LangGraph thread_id: same chat -> same thread
     -> checkpointer restores that chat's messages. user_id (profile/episodes)
@@ -189,7 +192,7 @@ async def run_orchestrator(graph, session_id: str, user_message: str, *, checkou
 
     try:
         if checkout_interrupt_id:
-            graph_input = Command(resume={checkout_interrupt_id: user_message})
+            graph_input = Command(resume={checkout_interrupt_id: checkout_action or user_message})
         else:
             graph_input = {
                 "messages": [HumanMessage(content=user_message)],

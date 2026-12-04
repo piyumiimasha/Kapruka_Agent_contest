@@ -53,7 +53,7 @@ async def thread_state(graph, session_id: str):
 
 def pending_checkout(snapshot) -> dict | None:
     for pause in snapshot.interrupts:
-        if isinstance(pause.value, dict) and pause.value.get("stage") == "details":
+        if isinstance(pause.value, dict) and pause.value.get("stage") in {"details", "review"}:
             return {**pause.value, "id": pause.id}
     return None
 

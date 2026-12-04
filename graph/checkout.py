@@ -29,6 +29,11 @@ TEXT_LIMITS = {
     "sender_name": (1, 80),
     "gift_message": (0, 300),
 }
+REVIEW_ACTIONS = {
+    "confirm": "Place order",
+    "change": "Change details",
+    "cancel": "Cancel",
+}
 
 
 def _normalize(field: str, value, today: date):
@@ -79,7 +84,7 @@ async def _canonical_city(query: str) -> tuple[str | None, str]:
     return None, "I couldn't find that delivery area. Please enter its city or suburb."
 
 
-async def _apply_details(state: AgentState, draft: dict) -> dict:
+async def _apply_details(state: AgentState, draft: dict, *, changing: bool = False) -> dict:
     today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
     message = state["messages"][-1].content
     products = next((
@@ -110,6 +115,9 @@ async def _apply_details(state: AgentState, draft: dict) -> dict:
         else:
             draft[field] = value
 
+    if changing and not any(field in provided for field in (*REQUIRED, "gift_message")):
+        issues.append("Please tell me which order details you want to change.")
+
     return {"checkout_draft": draft, "checkout_issue": "\n".join(issues)}
 
 
@@ -117,7 +125,10 @@ async def start_checkout(state: AgentState) -> dict:
     # The existing Choose button includes the product ID in the opening message.
     match = re.search(r"\(ID: ([A-Za-z0-9_-]{3,80})\)", state["messages"][-1].content)
     draft = {"cart": [{"product_id": match[1], "quantity": 1}]} if match else {}
-    return {**await _apply_details(state, draft), "agent": "order", "products": []}
+    return {
+        **await _apply_details(state, draft),
+        "checkout_status": "collecting", "agent": "order", "products": [],
+    }
 
 
 def next_checkout_step(state: AgentState) -> str:
@@ -145,12 +156,55 @@ def collect_checkout(state: AgentState) -> dict:
 
 
 async def update_checkout(state: AgentState) -> dict:
-    return await _apply_details(state, dict(state["checkout_draft"]))
-
-
-def checkout_ready(_state: AgentState) -> dict:
-    message = AIMessage(
-        content="Your order details are saved and ready for review.",
-        additional_kwargs={"agent": "order"},
+    return await _apply_details(
+        state, dict(state["checkout_draft"]), changing=state.get("checkout_status") == "changing",
     )
-    return {"messages": [message]}
+
+
+def review_checkout(state: AgentState) -> dict:
+    draft = state["checkout_draft"]
+    items = "\n".join(f"• {item['product_id']} × {item['quantity']}" for item in draft["cart"])
+    prompt = "\n".join([
+        "Review your order details.",
+        "",
+        "Products and quantities",
+        items,
+        "",
+        f"Recipient: {draft['recipient_name']}",
+        f"Phone: {draft['recipient_phone']}",
+        f"Address: {draft['address']}, {draft['city']}",
+        f"Delivery date: {draft['date']}",
+        f"Sender: {draft['sender_name']}",
+        f"Gift message: {draft.get('gift_message') or 'None'}",
+    ])
+    action = interrupt({
+        "stage": "review",
+        "prompt": prompt,
+        "actions": [{"id": key, "label": label} for key, label in REVIEW_ACTIONS.items()],
+    })
+    messages = [
+        AIMessage(content=prompt, additional_kwargs={"agent": "order"}),
+        HumanMessage(content=REVIEW_ACTIONS[action], additional_kwargs={"checkout_answer": True}),
+    ]
+    if action == "change":
+        return {
+            "messages": messages,
+            "checkout_status": "changing",
+            "checkout_issue": "What would you like to change? Send the updated details in one message.",
+        }
+    if action == "cancel":
+        messages.append(AIMessage(content="Checkout cancelled.", additional_kwargs={"agent": "order"}))
+        return {
+            "messages": messages, "checkout_draft": {},
+            "checkout_status": "cancelled", "checkout_issue": "",
+        }
+
+    messages.append(AIMessage(
+        content="Order details approved. Your draft is saved for placement.",
+        additional_kwargs={"agent": "order"},
+    ))
+    return {"messages": messages, "checkout_status": "approved", "checkout_issue": ""}
+
+
+def next_review_step(state: AgentState) -> str:
+    return "collect_checkout" if state["checkout_status"] == "changing" else "end"

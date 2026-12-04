@@ -1,5 +1,5 @@
 import asyncio
-from typing import Optional
+from typing import Literal, Optional
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
@@ -29,6 +29,7 @@ class ChatRequest(BaseModel):
     edit_human_index: Optional[int] = None
     edit_original: Optional[str] = None     # what the UI thinks it is editing (staleness check)
     checkout_interrupt_id: str | None = None
+    checkout_action: Literal["confirm", "change", "cancel"] | None = None
 
 
 class ChatRef(BaseModel):
@@ -134,12 +135,18 @@ async def _run_chat_turn(graph, user_id, session_id, chat_id, body: ChatRequest,
     if body.checkout_interrupt_id is not None:
         if not pending or pending["id"] != body.checkout_interrupt_id:
             raise HTTPException(status_code=409, detail="This checkout prompt has changed. Reload the chat.")
+        if pending["stage"] == "review" and body.checkout_action is None:
+            raise HTTPException(status_code=409, detail="Choose Place order, Change details, or Cancel.")
+        if pending["stage"] == "details" and body.checkout_action is not None:
+            raise HTTPException(status_code=409, detail="Complete the order details before reviewing the draft.")
+    elif body.checkout_action is not None:
+        raise HTTPException(status_code=409, detail="This checkout action needs an active review prompt.")
     elif pending:
         raise HTTPException(status_code=409, detail="Please respond to the current checkout prompt.")
 
     if body.edit_human_index is not None:
         if pending:
-            raise HTTPException(status_code=409, detail="Finish collecting order details before editing messages.")
+            raise HTTPException(status_code=409, detail="Finish checkout before editing messages.")
         try:
             await rewind_to_message(graph, session_id, body.edit_human_index, expected=body.edit_original)
         except NothingToEdit as e:
@@ -150,7 +157,10 @@ async def _run_chat_turn(graph, user_id, session_id, chat_id, body: ChatRequest,
     await touch_thread(user_id, chat_id, _title(message))
     if body.edit_human_index == 0:
         await set_title(user_id, chat_id, _title(message))
-    return await run_orchestrator(graph, session_id, message, checkout_interrupt_id=body.checkout_interrupt_id)
+    return await run_orchestrator(
+        graph, session_id, message,
+        checkout_interrupt_id=body.checkout_interrupt_id, checkout_action=body.checkout_action,
+    )
 
 
 @router.post("/stop")
