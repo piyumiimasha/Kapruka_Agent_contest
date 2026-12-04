@@ -374,7 +374,7 @@ function escapeHtml(t) {
 }
 function chatArea() { return document.getElementById('chat-area'); }
 
-function appendMessage(role, text, agent, editable = true) {
+function appendMessage(role, text, agent, editable = true, checkoutUrl = null) {
   const welcome = document.getElementById('welcome');
   if (welcome) welcome.remove();
   const div  = document.createElement('div');
@@ -386,6 +386,14 @@ function appendMessage(role, text, agent, editable = true) {
     ? `<div class="agent-tag agent-${agent}">${agent}</div>` : '';
   div.innerHTML = `<div class="msg-avatar">${initial}</div>
     <div class="msg-bubble">${tag}${escapeHtml(text)}</div>`;
+  if (role === 'bot' && typeof checkoutUrl === 'string' && /^https:\/\//i.test(checkoutUrl)) {
+    const link = document.createElement('a');
+    link.href = checkoutUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = 'Pay on Kapruka';
+    div.querySelector('.msg-bubble').append(document.createElement('br'), link);
+  }
   if (role === 'user') {
     // position among the user's messages = what the server edits by
     div.dataset.hi = String(chatArea().querySelectorAll('.message.user').length);
@@ -544,7 +552,7 @@ async function sendText(text, editInfo, checkoutAction) {
       document.querySelector('.checkout-actions')?.remove();
       _pendingCheckout = data.pending_checkout || null;
       if (data.reply) {
-        const reply = appendMessage('bot', data.reply, data.agent);
+        const reply = appendMessage('bot', data.reply, data.agent, true, data.checkout_url);
         renderCheckoutActions(reply, _pendingCheckout);
       }
       if (data.products && data.products.length) renderProductCards(data.products);
@@ -676,7 +684,7 @@ function renderConversation(data) {
     if (m.role === 'user') {
       appendMessage('user', m.content, null, m.editable !== false);
     } else {
-      appendMessage('bot', m.content, m.agent);
+      appendMessage('bot', m.content, m.agent, true, m.checkout_url);
       if (m.products && m.products.length) renderProductCards(m.products);
     }
   });

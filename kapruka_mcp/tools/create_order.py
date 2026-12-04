@@ -4,6 +4,7 @@ from kapruka_mcp.rate_limiter import consume_create_order
 async def create_order(
     cart: list, recipient: dict, delivery: dict,
     sender: dict, gift_message: str = None, currency: str = None,
+    *, response_format: str | None = None,
 ) -> dict:
     allowed, retry_after_ms = consume_create_order()
     if not allowed:
@@ -16,4 +17,6 @@ async def create_order(
         params["gift_message"] = gift_message
     if currency:
         params["currency"] = currency
-    return await mcp_fetch("kapruka_create_order", {"params": params})
+    if response_format:
+        params["response_format"] = response_format
+    return await mcp_fetch("kapruka_create_order", {"params": params}, read_only=False)

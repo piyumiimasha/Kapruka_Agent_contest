@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from agents.orchestrator import run_orchestrator, post_turn
 from db.thread_repository import touch_thread, set_title, delete_thread
 from graph import runs
+from graph.placement import UNKNOWN_ORDER, unknown_order
 from graph.history import (
     NothingToEdit, StaleEdit, EditBlocked, rewind_to_message, discard_unfinished_turn,
     pending_checkout, thread_state,
@@ -131,7 +132,8 @@ async def chat(body: ChatRequest, request: Request, response: Response,
 
 
 async def _run_chat_turn(graph, user_id, session_id, chat_id, body: ChatRequest, message: str):
-    pending = pending_checkout(await thread_state(graph, session_id))
+    snapshot = await thread_state(graph, session_id)
+    pending = pending_checkout(snapshot)
     if body.checkout_interrupt_id is not None:
         if not pending or pending["id"] != body.checkout_interrupt_id:
             raise HTTPException(status_code=409, detail="This checkout prompt has changed. Reload the chat.")
@@ -143,6 +145,12 @@ async def _run_chat_turn(graph, user_id, session_id, chat_id, body: ChatRequest,
         raise HTTPException(status_code=409, detail="This checkout action needs an active review prompt.")
     elif pending:
         raise HTTPException(status_code=409, detail="Please respond to the current checkout prompt.")
+
+    if "place_order" in snapshot.next:
+        # The approval was saved, but we have no receipt from that run.
+        # Complete the saved step without invoking the order tool again.
+        await graph.aupdate_state(snapshot.config, unknown_order(), as_node="place_order")
+        raise HTTPException(status_code=409, detail=UNKNOWN_ORDER)
 
     if body.edit_human_index is not None:
         if pending:

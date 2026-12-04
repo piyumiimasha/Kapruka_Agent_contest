@@ -156,8 +156,15 @@ def collect_checkout(state: AgentState) -> dict:
 
 
 async def update_checkout(state: AgentState) -> dict:
+    status = state.get("checkout_status")
+    if (
+        status == "rejected"
+        and state["messages"][-1].content.strip().casefold() == "retry"
+        and all(field in state["checkout_draft"] for field in REQUIRED)
+    ):
+        return {"checkout_issue": ""}
     return await _apply_details(
-        state, dict(state["checkout_draft"]), changing=state.get("checkout_status") == "changing",
+        state, dict(state["checkout_draft"]), changing=status in {"changing", "rejected"},
     )
 
 
@@ -199,12 +206,12 @@ def review_checkout(state: AgentState) -> dict:
             "checkout_status": "cancelled", "checkout_issue": "",
         }
 
-    messages.append(AIMessage(
-        content="Order details approved. Your draft is saved for placement.",
-        additional_kwargs={"agent": "order"},
-    ))
     return {"messages": messages, "checkout_status": "approved", "checkout_issue": ""}
 
 
 def next_review_step(state: AgentState) -> str:
-    return "collect_checkout" if state["checkout_status"] == "changing" else "end"
+    return {
+        "changing": "collect_checkout",
+        "approved": "place_order",
+        "cancelled": "end",
+    }[state["checkout_status"]]

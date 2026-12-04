@@ -40,9 +40,11 @@ def _pid(snap):
 
 
 def _may_have_placed_order(m) -> bool:
-    """Protect order receipts from older threads, where only reply text was saved."""
+    """Protect confirmed and uncertain orders, including legacy text-only receipts."""
     if not isinstance(m, AIMessage) or (m.additional_kwargs or {}).get("agent") != "order":
         return False
+    if m.additional_kwargs.get("order_status") in {"placed", "unknown"}:
+        return True
     text = (m.content or "").lower()
     return "http" in text or "order placed" in text or "✅" in text
 
@@ -69,7 +71,8 @@ def serialize_messages(msgs: list) -> list[dict]:
         elif isinstance(m, AIMessage):
             kw = m.additional_kwargs or {}
             out.append({"role": "assistant", "content": m.content,
-                        "agent": kw.get("agent"), "products": kw.get("products") or []})
+                        "agent": kw.get("agent"), "products": kw.get("products") or [],
+                        "checkout_url": kw.get("checkout_url")})
     return out
 
 
@@ -143,7 +146,7 @@ async def discard_unfinished_turn(graph, session_id: str) -> dict | None:
     if nothing was unfinished (the turn had already completed).
     """
     head = await thread_state(graph, session_id)
-    if not head.next or pending_checkout(head):
+    if not head.next or pending_checkout(head) or "place_order" in head.next:
         return None
     start = await _find_input_checkpoint(graph, session_id, head, lambda s: True)
     if start is None:

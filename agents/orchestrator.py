@@ -201,13 +201,17 @@ async def run_orchestrator(
             }
         out = await graph.ainvoke(graph_input, thread_config(session_id), durability="sync")
         pending = pending_checkout(await thread_state(graph, session_id)) if out.get("__interrupt__") else None
-        reply    = pending["prompt"] if pending else out["messages"][-1].content
+        latest = out["messages"][-1]
+        reply    = pending["prompt"] if pending else latest.content
         agent    = out.get("agent", "orchestrator")
         products = out.get("products", [])
 
         lf_trace.update(output=reply, metadata={"agent": agent})
         log.info(f"Reply ready | agent={agent} | products={len(products)}")
-        return {"reply": reply, "agent": agent, "products": products, "pending_checkout": pending}
+        result = {"reply": reply, "agent": agent, "products": products, "pending_checkout": pending}
+        if not pending and latest.additional_kwargs.get("checkout_url"):
+            result["checkout_url"] = latest.additional_kwargs["checkout_url"]
+        return result
 
     except Exception as e:
         lf_trace.update(metadata={"error": str(e)})

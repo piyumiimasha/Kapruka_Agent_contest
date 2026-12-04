@@ -2,7 +2,7 @@ from langgraph.graph import StateGraph, START, END
 from langchain_core.messages import AIMessage
 
 from graph.state import AgentState
-from graph import checkout, nodes
+from graph import checkout, nodes, placement
 from utils.intent_classifier import route_intent
 
 # route_intent() returns "discovery" | "delivery" | "order" | "orchestrator"
@@ -18,10 +18,12 @@ def _route(state: AgentState) -> str:
     messages = state["messages"]
     if (
         state.get("checkout_draft")
-        and "checkout_status" not in state
         and len(messages) >= 2
         and isinstance(messages[-2], AIMessage)
-        and messages[-2].content == "Your order details are saved and ready for review."
+        and messages[-2].content in {
+            "Your order details are saved and ready for review.",
+            "Order details approved. Your draft is saved for placement.",
+        }
         and messages[-1].content.strip().casefold().rstrip(".?!") in {"review order", "review my order"}
     ):
         return "checkout_ready"
@@ -44,6 +46,8 @@ def build_graph(checkpointer=None):
     g.add_node("update_checkout", checkout.update_checkout)
     # Keep the checkpoint node name used by Step 2.
     g.add_node("checkout_ready", checkout.review_checkout)
+    g.add_node("place_order", placement.place_order)
+    g.add_node("save_order_episode", placement.save_order_episode)
 
     g.add_edge(START, "load_context")
     g.add_edge("load_context", "classify")
@@ -64,7 +68,14 @@ def build_graph(checkpointer=None):
     g.add_conditional_edges("update_checkout", checkout.next_checkout_step, destinations)
     g.add_conditional_edges("checkout_ready", checkout.next_review_step, {
         "collect_checkout": "collect_checkout",
+        "place_order": "place_order",
         "end": END,
     })
+    g.add_conditional_edges("place_order", placement.after_placement, {
+        "collect_checkout": "collect_checkout",
+        "save_order_episode": "save_order_episode",
+        "end": END,
+    })
+    g.add_edge("save_order_episode", END)
 
     return g.compile(checkpointer=checkpointer)

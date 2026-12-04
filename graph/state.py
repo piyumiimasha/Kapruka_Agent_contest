@@ -19,4 +19,4 @@ class AgentState(TypedDict, total=False):
     # Saved with the conversation so the customer can fill in details over several turns.
     checkout_draft: dict
     checkout_issue: str
-    checkout_status: Literal["collecting", "changing", "approved", "cancelled"]
+    checkout_status: Literal["collecting", "changing", "approved", "cancelled", "rejected", "placed", "unknown"]

@@ -9,8 +9,10 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from api.routes import chat, threads
+from config.settings import settings
 from graph.builder import build_graph
 from graph.history import thread_config, thread_state
+from kapruka_mcp.mcp_client import RateLimitError
 
 
 COMPLETE_DRAFT = {
@@ -18,6 +20,12 @@ COMPLETE_DRAFT = {
     "recipient_name": "Nimal Perera", "recipient_phone": "0771234567",
     "address": "8 Main Street", "city": "Kandy", "date": "2099-12-31",
     "sender_name": "Amaya Silva", "gift_message": "Happy birthday!",
+}
+ORDER_RESULT = {
+    "checkout_url": "https://www.kapruka.com/pay/test",
+    "order_ref": "ORD-TEST-123",
+    "summary": {"grand_total": 7800, "currency": "LKR", "delivery_date": "2100-01-01"},
+    "expires_at": "2099-12-31T17:00:00+05:30",
 }
 
 
@@ -41,7 +49,8 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.replace("agents.orchestrator.trace", Mock())
         self.extract = self.replace("graph.checkout.extract_checkout_details", AsyncMock())
         self.city_lookup = self.replace("graph.checkout.list_delivery_cities", AsyncMock())
-        self.create_order = self.replace("kapruka_mcp.tools.create_order.create_order", AsyncMock())
+        self.create_order = self.replace("graph.placement.create_order", AsyncMock(return_value=ORDER_RESULT))
+        self.save_episode = self.replace("graph.placement.record_episode", AsyncMock())
 
     def replace(self, target, replacement):
         patcher = patch(target, replacement)
@@ -139,12 +148,28 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         approved = await self.send("Place order", new_review["id"], "confirm")
         self.assertEqual(approved.status_code, 200)
         self.assertIsNone(approved.json()["pending_checkout"])
-        self.assertIn("Order details approved", approved.json()["reply"])
+        self.assertIn("Order placed", approved.json()["reply"])
+        self.assertIn("ORD-TEST-123", approved.json()["reply"])
+        self.assertIn("Total: LKR 7800", approved.json()["reply"])
+        self.assertEqual(approved.json()["checkout_url"], ORDER_RESULT["checkout_url"])
         snapshot = await thread_state(self.graph, f"{self.user_id}_{self.chat_id}")
-        self.assertEqual(snapshot.values["checkout_status"], "approved")
-        self.assertEqual(snapshot.values["checkout_draft"], {**COMPLETE_DRAFT, "date": "2100-01-01"})
+        self.assertEqual(snapshot.values["checkout_status"], "placed")
+        self.assertEqual(snapshot.values["checkout_draft"], {})
         self.assertEqual((await self.send("Place order", new_review["id"], "confirm")).status_code, 409)
-        self.create_order.assert_not_awaited()
+        self.create_order.assert_awaited_once_with(
+            cart=COMPLETE_DRAFT["cart"],
+            recipient={"name": "Nimal Perera", "phone": "0771234567"},
+            delivery={"address": "8 Main Street", "city": "Kandy", "date": "2100-01-01"},
+            sender={"name": "Amaya Silva"}, gift_message="Happy birthday!",
+            currency=settings.kapruka_default_currency, response_format="json",
+        )
+        self.save_episode.assert_awaited_once()
+        reopened = await self.client.get(f"/api/threads/{self.chat_id}/messages")
+        self.assertEqual(reopened.json()["messages"][-1]["checkout_url"], ORDER_RESULT["checkout_url"])
+        edited = await self.client.post("/api/chat/", json={
+            "chat_id": self.chat_id, "message": "I want another product.", "edit_human_index": 0,
+        })
+        self.assertEqual(edited.status_code, 409)
 
     async def test_cancel_clears_review_and_draft(self):
         review = await self.open_review()
@@ -173,6 +198,104 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["pending_checkout"]["stage"], "review")
         self.assertIn("Recipient: Nimal Perera", response.json()["reply"])
         self.extract.assert_not_awaited()
+
+    async def test_merchant_rejection_requires_new_details_and_confirmation(self):
+        self.create_order.side_effect = [
+            {"text": "Error (date_not_deliverable): No slots on this date."},
+            ORDER_RESULT,
+        ]
+        review = await self.open_review()
+        declined = await self.send("Place order", review["id"], "confirm")
+        self.assertEqual(declined.status_code, 200)
+        self.assertNotIn("checkout_url", declined.json())
+        self.assertIn("No slots on this date", declined.json()["reply"])
+        details = declined.json()["pending_checkout"]
+        self.assertEqual(details["stage"], "details")
+        self.assertIn("delivery date", details["prompt"])
+        self.create_order.assert_awaited_once()
+        self.save_episode.assert_not_awaited()
+
+        self.extract.return_value = {"date": "2100-01-01"}
+        edited = await self.send("Deliver on 2100-01-01", details["id"])
+        new_review = edited.json()["pending_checkout"]
+        self.assertEqual(new_review["stage"], "review")
+        self.create_order.assert_awaited_once()
+        approved = await self.send("Place order", new_review["id"], "confirm")
+        self.assertEqual(approved.json()["checkout_url"], ORDER_RESULT["checkout_url"])
+        self.assertEqual(self.create_order.await_count, 2)
+        self.save_episode.assert_awaited_once()
+
+    async def test_rate_limit_retry_returns_to_review_without_submitting(self):
+        self.create_order.side_effect = RateLimitError("Order limit reached", 1000)
+        review = await self.open_review()
+        declined = await self.send("Place order", review["id"], "confirm")
+        details = declined.json()["pending_checkout"]
+        self.assertIn('say "retry"', details["prompt"])
+        retry = await self.send("retry", details["id"])
+        self.assertEqual(retry.json()["pending_checkout"]["stage"], "review")
+        self.create_order.assert_awaited_once()
+        self.save_episode.assert_not_awaited()
+
+    async def test_timeout_has_no_payment_link_and_cannot_be_retried_with_same_approval(self):
+        self.create_order.side_effect = TimeoutError()
+        review = await self.open_review()
+        result = await self.send("Place order", review["id"], "confirm")
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("did not confirm the order result", result.json()["reply"])
+        self.assertNotIn("checkout_url", result.json())
+        self.assertIsNone(result.json()["pending_checkout"])
+        repeat = await self.send("Place order", review["id"], "confirm")
+        self.assertEqual(repeat.status_code, 409)
+        self.create_order.assert_awaited_once()
+        self.save_episode.assert_not_awaited()
+
+    async def test_invalid_link_does_not_count_as_success(self):
+        self.create_order.return_value = {**ORDER_RESULT, "checkout_url": "javascript:alert(1)"}
+        review = await self.open_review()
+        result = await self.send("Place order", review["id"], "confirm")
+        self.assertIn("did not confirm the order result", result.json()["reply"])
+        self.assertNotIn("checkout_url", result.json())
+        self.save_episode.assert_not_awaited()
+
+    async def test_pending_placement_from_an_interrupted_run_is_not_replayed(self):
+        config = thread_config(f"{self.user_id}_{self.chat_id}")
+        await self.graph.aupdate_state(config, {
+            "checkout_status": "approved", "checkout_draft": COMPLETE_DRAFT, "agent": "order",
+        }, as_node="checkout_ready")
+        pending = await thread_state(self.graph, f"{self.user_id}_{self.chat_id}")
+        self.assertEqual(pending.next, ("place_order",))
+        reopened = await self.client.get(f"/api/threads/{self.chat_id}/messages")
+        self.assertIn("did not confirm", reopened.json()["messages"][-1]["content"])
+
+        response = await self.send("Any news on my order?")
+        self.assertEqual(response.status_code, 409)
+        recovered = await thread_state(self.graph, f"{self.user_id}_{self.chat_id}")
+        self.assertEqual(recovered.values["checkout_status"], "unknown")
+        self.assertEqual(recovered.next, ())
+        self.create_order.assert_not_awaited()
+        self.save_episode.assert_not_awaited()
+
+    async def test_stop_and_duplicate_requests_are_blocked_during_placement(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def place(**kwargs):
+            started.set()
+            await release.wait()
+            return ORDER_RESULT
+
+        self.create_order.side_effect = place
+        review = await self.open_review()
+        request = asyncio.create_task(self.send("Place order", review["id"], "confirm"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            stop = await self.client.post("/api/chat/stop", json={"chat_id": self.chat_id})
+            self.assertEqual(stop.json(), {"result": "protected"})
+            self.assertEqual((await self.send("Place order", review["id"], "confirm")).status_code, 409)
+        finally:
+            release.set()
+            result = await request
+        self.assertEqual(result.json()["checkout_url"], ORDER_RESULT["checkout_url"])
+        self.create_order.assert_awaited_once()
 
     async def test_invalid_fields_and_ambiguous_city_keep_the_checkout_paused(self):
         self.extract.return_value = {
