@@ -1,5 +1,5 @@
 import asyncio
-from typing import Optional
+from typing import Literal, Optional
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
@@ -8,8 +8,10 @@ from pydantic import BaseModel
 from agents.orchestrator import run_orchestrator, post_turn
 from db.thread_repository import touch_thread, set_title, delete_thread
 from graph import runs
+from graph.placement import UNKNOWN_ORDER, unknown_order
 from graph.history import (
     NothingToEdit, StaleEdit, EditBlocked, rewind_to_message, discard_unfinished_turn,
+    pending_checkout, thread_state,
 )
 from kapruka_mcp.rate_limiter import get_rate_limit_status
 from kapruka_mcp.tools.get_product import get_product
@@ -27,6 +29,8 @@ class ChatRequest(BaseModel):
     # Edit: re-run from just before the N-th user message (0-based) with this new text.
     edit_human_index: Optional[int] = None
     edit_original: Optional[str] = None     # what the UI thinks it is editing (staleness check)
+    checkout_interrupt_id: str | None = None
+    checkout_action: Literal["confirm", "change", "cancel"] | None = None
 
 
 class ChatRef(BaseModel):
@@ -82,50 +86,89 @@ async def chat(body: ChatRequest, request: Request, response: Response,
         raise HTTPException(status_code=409,
                             detail="A reply is already being generated in this chat.")
 
-    # Edit = time travel to just before that message, then run the new text as a normal turn.
+    resuming = body.checkout_interrupt_id is not None
+    # Reserve this thread before checking its checkpoint or changing the sidebar.
+    task = asyncio.create_task(_run_chat_turn(graph, user_id, session_id, chat_id, body, message))
+    runs.register(session_id, task, protected=resuming)
+    detached = False
+    try:
+        await asyncio.wait({task})
+        if task.cancelled():  # the user pressed Stop
+            snap = await thread_state(graph, session_id)
+            pending = pending_checkout(snap)
+            if pending:
+                result = {"reply": pending["prompt"], "agent": "order", "products": [], "pending_checkout": pending}
+            else:
+                try:
+                    out = await discard_unfinished_turn(graph, session_id)
+                    if out and out.get("empty"):
+                        await delete_thread(user_id, chat_id)
+                except Exception as e:
+                    log.warning(f"Could not discard the stopped turn: {e}")
+                result = {"stopped": True, "reply": "", "agent": None, "products": [],
+                          "removed_message": message}
+        else:
+            result = task.result()
+    except asyncio.CancelledError:
+        if not resuming:
+            task.cancel()
+        detached = True
+
+        def release(finished):
+            runs.unregister(session_id, finished)
+            if not finished.cancelled() and finished.exception():
+                log.warning("The disconnected chat request did not finish successfully")
+
+        task.add_done_callback(release)
+        raise
+    finally:
+        if not detached:
+            runs.unregister(session_id, task)
+
+    if not result.get("stopped"):
+        background.add_task(post_turn, session_id, user_id, message, result["reply"], result["agent"])
+    return {**result, "session_id": session_id, "chat_id": chat_id,
+            "rate_limits": get_rate_limit_status()}
+
+
+async def _run_chat_turn(graph, user_id, session_id, chat_id, body: ChatRequest, message: str):
+    snapshot = await thread_state(graph, session_id)
+    pending = pending_checkout(snapshot)
+    if body.checkout_interrupt_id is not None:
+        if not pending or pending["id"] != body.checkout_interrupt_id:
+            raise HTTPException(status_code=409, detail="This checkout prompt has changed. Reload the chat.")
+        if pending["stage"] == "review" and body.checkout_action is None:
+            raise HTTPException(status_code=409, detail="Choose Place order, Change details, or Cancel.")
+        if pending["stage"] == "details" and body.checkout_action is not None:
+            raise HTTPException(status_code=409, detail="Complete the order details before reviewing the draft.")
+    elif body.checkout_action is not None:
+        raise HTTPException(status_code=409, detail="This checkout action needs an active review prompt.")
+    elif pending:
+        raise HTTPException(status_code=409, detail="Please respond to the current checkout prompt.")
+
+    if "place_order" in snapshot.next:
+        # The approval was saved, but we have no receipt from that run.
+        # Complete the saved step without invoking the order tool again.
+        await graph.aupdate_state(snapshot.config, unknown_order(), as_node="place_order")
+        raise HTTPException(status_code=409, detail=UNKNOWN_ORDER)
+
     if body.edit_human_index is not None:
+        if pending:
+            raise HTTPException(status_code=409, detail="Finish checkout before editing messages.")
         try:
-            await rewind_to_message(graph, session_id, body.edit_human_index,
-                                    expected=body.edit_original)
+            await rewind_to_message(graph, session_id, body.edit_human_index, expected=body.edit_original)
         except NothingToEdit as e:
             raise HTTPException(status_code=404, detail=str(e))
         except (EditBlocked, StaleEdit) as e:
             raise HTTPException(status_code=409, detail=str(e))
 
-    await touch_thread(user_id, chat_id, _title(message))   # sidebar entry; first message sets the title
+    await touch_thread(user_id, chat_id, _title(message))
     if body.edit_human_index == 0:
         await set_title(user_id, chat_id, _title(message))
-
-    log.info(f"Chat | session={session_id} | msg={message[:80]}"
-             f"{' | EDIT #' + str(body.edit_human_index) if body.edit_human_index is not None else ''}")
-
-    # Run as a task so /stop can cancel it. asyncio.wait never re-raises the task's own error.
-    task = asyncio.create_task(run_orchestrator(graph, session_id, message))
-    runs.register(session_id, task)
-    try:
-        await asyncio.wait({task})
-    except asyncio.CancelledError:          # the HTTP request itself was cancelled
-        task.cancel()
-        raise
-    finally:
-        runs.unregister(session_id, task)
-
-    if task.cancelled():                    # the user pressed Stop
-        try:
-            out = await discard_unfinished_turn(graph, session_id)
-            if out and out.get("empty"):
-                await delete_thread(user_id, chat_id)   # a stopped first message leaves no chat behind
-        except Exception as e:
-            log.warning(f"Could not discard the stopped turn: {e}")
-        return {"stopped": True, "reply": "", "agent": None, "products": [],
-                "removed_message": message, "session_id": session_id,
-                "chat_id": chat_id, "rate_limits": get_rate_limit_status()}
-
-    result = task.result()                  # re-raises -> the app's generic error handler
-    background.add_task(post_turn, session_id, user_id, message,
-                        result["reply"], result["agent"])
-    return {**result, "session_id": session_id, "chat_id": chat_id,
-            "rate_limits": get_rate_limit_status()}
+    return await run_orchestrator(
+        graph, session_id, message,
+        checkout_interrupt_id=body.checkout_interrupt_id, checkout_action=body.checkout_action,
+    )
 
 
 @router.post("/stop")

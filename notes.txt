@@ -1,0 +1,11 @@
+
+1.kapruka_create_order mcp is not being used when user provide order details insted it goes to orchastrator and says successfully placed order
+when placing order agent only ask for  "full name of the person who will receive the flowers?" half details
+
+2.delivery agent doesnt answer if the delivery is possible
+"Error: Error code: 400 - {'error': {'message': "'messages.10' : for 'role:assistant' the following must be satisfied
+[('messages.10.function_call' : Value is not nullable)]", 'type': 'invalid_request_error'}}"
+
+
+3.add a human feedback node with interrupt before - to ask customer details before placing an order(kapruka_create_order mcp)
+and another interrupt to confirm placing the order

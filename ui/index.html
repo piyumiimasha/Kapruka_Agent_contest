@@ -93,6 +93,7 @@ header{display:flex;align-items:center;justify-content:space-between;padding:14p
 body.busy .edit-btn{display:none}
 .edit-ta{width:100%;min-width:240px;min-height:60px;background:var(--bg);border:1px solid var(--accent);border-radius:8px;color:var(--text);font-family:var(--sans);font-size:14px;line-height:1.5;padding:8px 10px;resize:vertical;outline:none}
 .edit-actions{display:flex;gap:8px;margin-top:8px;justify-content:flex-end}
+.checkout-actions{flex-wrap:wrap;justify-content:flex-start}
 .edit-actions button{padding:6px 12px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;font-family:var(--sans);border:1px solid var(--border);background:transparent;color:var(--muted)}
 .edit-actions .e-save{background:var(--accent);border-color:var(--accent);color:#fff}
 #toast{position:fixed;left:50%;bottom:92px;transform:translateX(-50%) translateY(10px);background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:10px 16px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:all .2s;z-index:300;max-width:90vw}
@@ -253,6 +254,7 @@ const API = 'http://localhost:8000';
 let _currentProduct = null;
 let _currentChatId  = null;     // = the LangGraph thread; new per chat
 let _busy = false;              // a request is in flight
+let _pendingCheckout = null;
 let _refreshT = null;
 let _toastT = null;
 
@@ -289,6 +291,8 @@ function welcomeHTML() {
 function startNewChat() {
   if (_busy) return;
   _currentChatId = crypto.randomUUID();      // new chat_id -> new thread
+  _pendingCheckout = null;
+  syncCheckoutControls();
   document.getElementById('chat-area').innerHTML = welcomeHTML();
   highlightActiveThread();
   closeSidebar();
@@ -370,7 +374,7 @@ function escapeHtml(t) {
 }
 function chatArea() { return document.getElementById('chat-area'); }
 
-function appendMessage(role, text, agent) {
+function appendMessage(role, text, agent, editable = true, checkoutUrl = null) {
   const welcome = document.getElementById('welcome');
   if (welcome) welcome.remove();
   const div  = document.createElement('div');
@@ -382,18 +386,48 @@ function appendMessage(role, text, agent) {
     ? `<div class="agent-tag agent-${agent}">${agent}</div>` : '';
   div.innerHTML = `<div class="msg-avatar">${initial}</div>
     <div class="msg-bubble">${tag}${escapeHtml(text)}</div>`;
+  if (role === 'bot' && typeof checkoutUrl === 'string' && /^https:\/\//i.test(checkoutUrl)) {
+    const link = document.createElement('a');
+    link.href = checkoutUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = 'Pay on Kapruka';
+    div.querySelector('.msg-bubble').append(document.createElement('br'), link);
+  }
   if (role === 'user') {
     // position among the user's messages = what the server edits by
     div.dataset.hi = String(chatArea().querySelectorAll('.message.user').length);
     div.dataset.text = text;
-    const eb = document.createElement('button');
-    eb.className = 'edit-btn'; eb.textContent = '✎ Edit'; eb.title = 'Edit this message and resend';
-    eb.onclick = () => startEdit(div);
-    div.appendChild(eb);
+    if (editable) {
+      const eb = document.createElement('button');
+      eb.className = 'edit-btn'; eb.textContent = '✎ Edit'; eb.title = 'Edit this message and resend';
+      eb.onclick = () => startEdit(div);
+      div.appendChild(eb);
+    }
   }
   chatArea().appendChild(div);
   chatArea().scrollTop = chatArea().scrollHeight;
   return div;
+}
+
+function renderCheckoutActions(message, pending) {
+  if (pending?.stage !== 'review') return;
+  const actions = document.createElement('div');
+  actions.className = 'edit-actions checkout-actions';
+  for (const action of pending.actions) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = action.label;
+    button.className = action.id === 'confirm' ? 'e-save' : 'e-cancel';
+    button.onclick = () => {
+      if (!_busy && _pendingCheckout?.id === pending.id) {
+        sendText(action.label, null, action.id);
+      }
+    };
+    actions.appendChild(button);
+  }
+  message.querySelector('.msg-bubble').appendChild(actions);
+  chatArea().scrollTop = chatArea().scrollHeight;
 }
 
 function appendTyping() {
@@ -443,12 +477,22 @@ function renderProductCards(products) {
 const SEND_ICON = '<svg viewBox="0 0 24 24"><path d="M2 21l21-9L2 3v7l15 2-15 2z"/></svg>';
 const STOP_ICON = '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
 
+function syncCheckoutControls() {
+  const reviewing = _pendingCheckout?.stage === 'review';
+  document.getElementById('message-input').disabled = reviewing;
+  document.getElementById('send-btn').disabled = reviewing || (_busy && Boolean(_pendingCheckout));
+  document.querySelectorAll('.checkout-actions button').forEach(button => {
+    button.disabled = _busy;
+  });
+}
+
 function setBusy(b) {
   _busy = b;
   const btn = document.getElementById('send-btn');
   btn.classList.toggle('stop', b);                // while generating, the send button is the Stop button
   btn.innerHTML = b ? STOP_ICON : SEND_ICON;
   btn.title = b ? 'Stop generating' : 'Send';
+  syncCheckoutControls();
   document.body.classList.toggle('busy', b);      // hides the Edit buttons
   document.getElementById('sb-new').disabled = b;
   if (!b) refreshThreads();
@@ -459,22 +503,25 @@ function onSendClick() { if (_busy) stopGeneration(); else sendMessage(); }
 async function sendMessage() {
   const input = document.getElementById('message-input');
   const text  = input.value.trim();
-  if (!text || _busy) return;
+  if (!text || _busy || _pendingCheckout?.stage === 'review') return;
   input.value = ''; input.style.height = 'auto';
   await sendText(text, null);
 }
 
 // editInfo = { index, original } when this is an edited message (the server rewinds to before it first)
-async function sendText(text, editInfo) {
+async function sendText(text, editInfo, checkoutAction) {
   if (!getToken()) { document.getElementById('auth-overlay').style.display = 'flex'; return; }
   const input  = document.getElementById('message-input');
   const chatId = getChatId();
+  const pending = _pendingCheckout;
 
   setBusy(true);
-  const userEl = appendMessage('user', text);
+  const userEl = appendMessage('user', text, null, !pending);
   appendTyping();
   try {
     const body = { message: text, chat_id: chatId };
+    if (pending) body.checkout_interrupt_id = pending.id;
+    if (checkoutAction) body.checkout_action = checkoutAction;
     if (editInfo) { body.edit_human_index = editInfo.index; body.edit_original = editInfo.original; }
     const res = await fetch(`${API}/api/chat/`, {
       method: 'POST', headers: authHeaders(), body: JSON.stringify(body),
@@ -492,24 +539,37 @@ async function sendText(text, editInfo) {
       toast('Stopped. Your message is back in the box.');
       return;
     }
-    if (editInfo && (res.status === 404 || res.status === 409)) {
-      toast(data.detail || 'That message can no longer be edited.');
+    if (res.status === 409 || (editInfo && res.status === 404)) {
+      userEl.remove();
+      toast(data.detail || 'The chat has changed. Please try again.');
       await loadConversation(chatId);              // show what the server really has
       return;
     }
     if (!res.ok) {
+      if (checkoutAction) userEl.remove();
       appendMessage('bot', `Error: ${data.message || data.error || data.detail || 'Something went wrong'}`);
     } else {
-      if (data.reply) appendMessage('bot', data.reply, data.agent);
+      document.querySelector('.checkout-actions')?.remove();
+      _pendingCheckout = data.pending_checkout || null;
+      if (data.reply) {
+        const reply = appendMessage('bot', data.reply, data.agent, true, data.checkout_url);
+        renderCheckoutActions(reply, _pendingCheckout);
+      }
       if (data.products && data.products.length) renderProductCards(data.products);
       updateRateBar(data.rate_limits);
     }
   } catch {
     removeTyping();
-    appendMessage('bot', 'Could not reach the server. Please try again.');
+    if (pending) {
+      await loadConversation(chatId);
+      toast('Could not reach the server. Check the current prompt before retrying.');
+    } else {
+      appendMessage('bot', 'Could not reach the server. Please try again.');
+    }
   } finally {
     setBusy(false);
-    input.focus();
+    if (input.disabled) document.querySelector('.checkout-actions button')?.focus();
+    else input.focus();
   }
 }
 
@@ -533,6 +593,7 @@ function toast(msg) {
 // ── Edit a message (time travel) ───────────────────────────────────────────
 function startEdit(msgEl) {
   if (_busy) { toast('Wait for the reply, or press Stop.'); return; }
+  if (_pendingCheckout) { toast('Finish checkout before editing messages.'); return; }
   const bubble   = msgEl.querySelector('.msg-bubble');
   const original = msgEl.dataset.text || '';
   const idx      = parseInt(msgEl.dataset.hi, 10);
@@ -621,12 +682,18 @@ function renderConversation(data) {
   area.innerHTML = '';
   (data.messages || []).forEach(m => {
     if (m.role === 'user') {
-      appendMessage('user', m.content);
+      appendMessage('user', m.content, null, m.editable !== false);
     } else {
-      appendMessage('bot', m.content, m.agent);
+      appendMessage('bot', m.content, m.agent, true, m.checkout_url);
       if (m.products && m.products.length) renderProductCards(m.products);
     }
   });
+  _pendingCheckout = data.pending_checkout || null;
+  if (_pendingCheckout) {
+    const prompt = appendMessage('bot', _pendingCheckout.prompt, 'order');
+    renderCheckoutActions(prompt, _pendingCheckout);
+  }
+  syncCheckoutControls();
   if (!area.children.length) area.innerHTML = welcomeHTML();
   area.scrollTop = area.scrollHeight;
 }
@@ -721,6 +788,7 @@ function populateModal(p) {
 
 function startOrder() {
   if (!_currentProduct || _busy) return;
+  if (_pendingCheckout) { toast('This chat already has an order draft.'); return; }
   const p = _currentProduct;
   closeModal();
   const msg = `I want to order the "${p.name}"${p.id ? ` (ID: ${p.id})` : ''}. It costs ${p.price || 'LKR'}. Please help me place this order.`;

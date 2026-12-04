@@ -12,13 +12,19 @@ INTENT_TRACK     = "track"
 INTENT_MEMORY    = "memory"
 INTENT_CHITCHAT  = "chitchat"
 
+_DELIVERY_QUESTIONS = [
+    r"\b(?:can|could|do|does|will|would)\b[^.!?]*\b(?:deliver|ship|send to)\b",
+    r"\b(?:can|could) (?:i|we) get\b[^.!?]*\bdelivered\b",
+    r"\bis (?:same.day )?delivery (?:available|possible)\b",
+    r"\bdelivery (?:available|possible|feasibility)\b",
+]
+
 _RULES = [
     (INTENT_TRACK,    [r"track", r"where is my order", r"order status", r"order number"]),
     (INTENT_ORDER,    [r"place.*order", r"confirm.*order", r"checkout", r"buy.*now",
                        r"purchase", r"pay", r"yes.*order", r"go ahead", r"i want to order",
                        r"proceed", r"confirm"]),
-    (INTENT_DELIVERY, [r"^can you deliver", r"^do you deliver", r"^is delivery available",
-                       r"delivery available", r"deliver to my"]),
+    (INTENT_DELIVERY, [r"deliver to my"]),
     (INTENT_PRODUCT,  [r"tell me more", r"more details", r"more about", r"product id",
                        r"show me that", r"more info"]),
     (INTENT_SEARCH,   [r"find", r"search", r"look.*for", r"show me", r"under \d+",
@@ -62,11 +68,16 @@ def _is_order_context(message: str) -> bool:
 def classify_intent(message: str) -> tuple[str | None, bool]:
     msg = message.strip().lower()
 
+    if any(re.search(pattern, msg) for pattern in _DELIVERY_QUESTIONS):
+        return INTENT_DELIVERY, True
+
     # Short messages defer to LLM
     words = msg.split()
     if len(words) <= 2 and not any(
         re.search(p, msg) for _, patterns in _RULES[:4] for p in patterns
     ):
+        if any(re.search(pattern, msg) for pattern in _RULES[-1][1]):
+            return INTENT_CHITCHAT, True
         log.debug(f"Short answer, deferring to LLM: '{msg}'")
         return None, False
 

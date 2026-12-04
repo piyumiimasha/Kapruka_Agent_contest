@@ -1,0 +1,153 @@
+"""Submit the draft from the checkout approval and store Kapruka's result."""
+
+import re
+from urllib.parse import urlsplit
+
+from langchain_core.messages import AIMessage
+
+from config.settings import settings
+from graph.state import AgentState
+from kapruka_mcp.mcp_client import McpError, RateLimitError
+from kapruka_mcp.tools.create_order import create_order
+from memory.episodic_memory import record_episode
+from utils.logger import get_logger
+
+log = get_logger("Placement")
+
+UNKNOWN_ORDER = (
+    "Kapruka did not confirm the order result. Check whether you received a payment link "
+    "or contact Kapruka before starting another checkout."
+)
+CORRECT_FIELDS = {
+    "cart": {"empty_cart", "product_not_found", "product_out_of_stock"},
+    "city": {"city_not_found", "city_not_deliverable", "city_not_deliverable_for_item"},
+    "date": {"past_delivery_date", "date_not_deliverable"},
+}
+
+
+def _issue(draft: dict, reason: str, *, retryable: bool = False) -> dict:
+    match = re.search(r"Error \(([a-z_]+)\):\s*(.+)", reason, re.DOTALL)
+    draft = dict(draft)
+    if match:
+        code, reason = match.groups()
+        for field, codes in CORRECT_FIELDS.items():
+            if code in codes:
+                draft.pop(field, None)
+    instruction = (
+        'When you are ready, say "retry" to review the same draft again.'
+        if retryable else "Send the corrected details to review the order again."
+    )
+    return {
+        "checkout_draft": draft,
+        "checkout_status": "rejected",
+        "checkout_issue": f"Kapruka declined the order. {reason.strip()}\n{instruction}",
+    }
+
+
+def _payment_url(result: dict) -> str | None:
+    value = result.get("checkout_url")
+    if not isinstance(value, str) or re.search(r"[\s\\\x00-\x1f\x7f]", value):
+        return None
+    try:
+        url = urlsplit(value)
+        if url.scheme == "https" and url.hostname and url.username is None and url.password is None:
+            if url.port is None or url.port == 443:
+                return value
+    except ValueError:
+        pass
+    return None
+
+
+def unknown_order() -> dict:
+    return {
+        "messages": [AIMessage(content=UNKNOWN_ORDER, additional_kwargs={"agent": "order", "order_status": "unknown"})],
+        "checkout_status": "unknown", "checkout_draft": {}, "checkout_issue": "",
+        "agent": "order", "products": [],
+    }
+
+
+async def place_order(state: AgentState) -> dict:
+    draft = state["checkout_draft"]
+    try:
+        result = await create_order(
+            cart=draft["cart"],
+            recipient={"name": draft["recipient_name"], "phone": draft["recipient_phone"]},
+            delivery={"address": draft["address"], "city": draft["city"], "date": draft["date"]},
+            sender={"name": draft["sender_name"]},
+            gift_message=draft.get("gift_message"),
+            currency=settings.kapruka_default_currency,
+            response_format="json",
+        )
+    except RateLimitError as exc:
+        return _issue(draft, str(exc), retryable=True)
+    except McpError as exc:
+        if re.search(r"Error \([a-z_]+\):\s*\S", str(exc)):
+            return _issue(draft, str(exc))
+        if exc.status in {401, 403, 429}:
+            reason = {
+                401: "The Kapruka session expired.",
+                403: "Kapruka refused this request.",
+                429: "Kapruka is receiving too many requests. Wait a moment before trying again.",
+            }[exc.status]
+            return _issue(draft, reason, retryable=True)
+        if exc.status in {400, 422}:
+            return _issue(draft, "Kapruka could not accept these order details.")
+        log.warning("Kapruka order response could not be verified")
+        return unknown_order()
+    except Exception:
+        log.warning("Kapruka order request did not return a confirmed result")
+        return unknown_order()
+
+    if not isinstance(result, dict):
+        return unknown_order()
+    error = result.get("text")
+    if isinstance(error, str) and re.match(r"Error \([a-z_]+\):\s*\S", error):
+        return _issue(draft, error)
+
+    payment_url = _payment_url(result)
+    if payment_url is None:
+        return unknown_order()
+
+    lines = ["Order placed. Use the Kapruka link to complete payment."]
+    reference = result.get("order_ref")
+    if isinstance(reference, str) and reference:
+        lines.append(f"Checkout reference: {reference}")
+    summary = result.get("summary")
+    if isinstance(summary, dict):
+        if summary.get("grand_total") is not None and summary.get("currency"):
+            lines.append(f"Total: {summary['currency']} {summary['grand_total']}")
+        if summary.get("delivery_date"):
+            lines.append(f"Delivery date: {summary['delivery_date']}")
+    if result.get("expires_at"):
+        lines.append(f"Payment link expires: {result['expires_at']}")
+    message = AIMessage(content="\n".join(lines), additional_kwargs={
+        "agent": "order", "order_status": "placed",
+        "checkout_url": payment_url, "checkout_reference": reference,
+    })
+    return {"messages": [message], "checkout_status": "placed", "checkout_issue": ""}
+
+
+def after_placement(state: AgentState) -> str:
+    return {
+        "rejected": "collect_checkout",
+        "placed": "save_order_episode",
+        "unknown": "end",
+    }[state["checkout_status"]]
+
+
+async def save_order_episode(state: AgentState) -> dict:
+    draft = state["checkout_draft"]
+    reference = state["messages"][-1].additional_kwargs.get("checkout_reference")
+    quantity = sum(item["quantity"] for item in draft["cart"])
+    try:
+        await record_episode(
+            state["user_id"],
+            f"Placed a Kapruka order for {quantity} item(s) in {draft['city']} for {draft['date']}.",
+            metadata={
+                "outcome": "order_placed", "checkout_reference": reference, "city": draft["city"],
+                "date": draft["date"], "item_count": quantity,
+            },
+        )
+    except Exception:
+        log.warning("Could not record the completed Kapruka order in memory")
+    return {"checkout_draft": {}}

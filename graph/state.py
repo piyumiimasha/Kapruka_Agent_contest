@@ -1,4 +1,4 @@
-from typing import Annotated, TypedDict
+from typing import Annotated, Literal, TypedDict
 from langgraph.graph.message import add_messages
 
 
@@ -15,3 +15,8 @@ class AgentState(TypedDict, total=False):
     intent: str
     agent: str
     products: list
+
+    # Saved with the conversation so the customer can fill in details over several turns.
+    checkout_draft: dict
+    checkout_issue: str
+    checkout_status: Literal["collecting", "changing", "approved", "cancelled", "rejected", "placed", "unknown"]

@@ -68,7 +68,11 @@ async def get_session_id() -> str:
     return _session_id
 
 
-async def mcp_fetch(tool_name: str, params: dict) -> dict:
+async def mcp_fetch(tool_name: str, params: dict, *, read_only: bool = True) -> dict:
+    return await _call_tool(tool_name, params, retry_session=read_only, read_only=read_only)
+
+
+async def _call_tool(tool_name: str, params: dict, *, retry_session: bool, read_only: bool) -> dict:
     allowed, retry_after_ms = consume_request()
     if not allowed:
         raise RateLimitError(
@@ -88,9 +92,9 @@ async def mcp_fetch(tool_name: str, params: dict) -> dict:
         },
     }
 
-    log.debug(f"→ {tool_name} | params={params}")
+    log.debug(f"Calling {tool_name}")
 
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=30, follow_redirects=read_only) as client:
         response = await client.post(
             MCP_URL,
             json=payload,
@@ -101,14 +105,16 @@ async def mcp_fetch(tool_name: str, params: dict) -> dict:
             },
         )
 
-    log.debug(f"← {tool_name} | status={response.status_code}")
+    log.debug(f"{tool_name} returned HTTP {response.status_code}")
 
     # Session expired — reinitialize and retry once
     if response.status_code in (401, 403) or "Missing session ID" in response.text:
-        log.warning("Session expired, reinitializing...")
         global _session_id
         _session_id = None
-        return await mcp_fetch(tool_name, params)
+        if retry_session:
+            log.warning("Session expired, reinitializing...")
+            return await _call_tool(tool_name, params, retry_session=False, read_only=read_only)
+        raise McpError("The Kapruka session expired. Please try again.", 401)
 
     if response.status_code != 200:
         raise McpError(f"HTTP {response.status_code}: {response.text[:300]}", response.status_code)
@@ -130,8 +136,11 @@ async def mcp_fetch(tool_name: str, params: dict) -> dict:
 
     # Unwrap content[0].text → JSON
     content = result.get("content", []) if isinstance(result, dict) else []
-    if content and content[0].get("type") == "text":
-        text = content[0]["text"]
+    text = content[0].get("text") if content and content[0].get("type") == "text" else None
+    structured = result.get("structuredContent") if isinstance(result, dict) else None
+    if text is None and isinstance(structured, dict):
+        text = structured.get("result")
+    if isinstance(text, str):
         try:
             return json.loads(text)
         except json.JSONDecodeError:
