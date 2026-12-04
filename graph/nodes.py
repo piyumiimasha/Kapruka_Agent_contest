@@ -1,6 +1,7 @@
 """
 Graph nodes. Each node wraps an EXISTING function - no agent logic lives here.
 """
+import json
 from contextlib import contextmanager
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -98,9 +99,17 @@ async def classify(state: AgentState, config: RunnableConfig):
 
         if not confident or not intent:
             forced = _force_classify(text)
+            previous = state["messages"][-2] if len(state["messages"]) >= 2 else None
             if forced:
                 intent = forced
                 log.info(f"Keyword override: intent='{intent}'")
+            elif (
+                isinstance(previous, AIMessage)
+                and previous.additional_kwargs.get("agent") == "delivery"
+                and isinstance(previous.content, str)
+                and previous.content.rstrip().endswith("?")
+            ):
+                intent = "delivery"
             else:
                 intent = await _classify_with_llm(text, lf)
                 log.info(f"LLM fallback: intent='{intent}'")
@@ -127,10 +136,20 @@ async def discovery(state: AgentState, config: RunnableConfig):
 
 
 async def delivery(state: AgentState, config: RunnableConfig):
+    memory = state.get("memory_context", "")
+    for message in reversed(state["messages"][:-1]):
+        if isinstance(message, AIMessage) and message.additional_kwargs.get("products"):
+            products = [
+                {"product_id": p["id"], "name": p.get("name")}
+                for p in message.additional_kwargs["products"] if p.get("id")
+            ]
+            if products:
+                memory += "\nRecently shown products (use only when the user refers to one): " + json.dumps(products)
+            break
     with _span("agent-delivery", agent="delivery") as lf:
         reply = await run_delivery_agent(
             _latest_text(state), _history(state),
-            state.get("memory_context", ""), lf,
+            memory, lf,
         )
     return {
         "messages": [_ai(reply, "delivery")],
