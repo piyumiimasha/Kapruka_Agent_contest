@@ -15,3 +15,7 @@ class AgentState(TypedDict, total=False):
     intent: str
     agent: str
     products: list
+
+    # Saved with the conversation so the customer can fill in details over several turns.
+    checkout_draft: dict
+    checkout_issue: str

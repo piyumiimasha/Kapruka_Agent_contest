@@ -9,9 +9,11 @@ import re
 import json
 from groq import AsyncGroq
 from langchain_core.messages import HumanMessage
+from langgraph.types import Command
 
 from config.settings import settings
 from graph.context import current_trace
+from graph.history import pending_checkout, thread_config, thread_state
 from memory.semantic_memory import (
     update_preferences, add_recipient, add_interest, add_dislike,
 )
@@ -168,7 +170,7 @@ async def post_turn(session_id: str, user_id: str,
     await _extract_and_save_from_llm(user_id, user_message, reply)
 
 
-async def run_orchestrator(graph, session_id: str, user_message: str) -> dict:
+async def run_orchestrator(graph, session_id: str, user_message: str, *, checkout_interrupt_id: str | None = None) -> dict:
     """
     session_id doubles as the LangGraph thread_id: same chat -> same thread
     -> checkpointer restores that chat's messages. user_id (profile/episodes)
@@ -180,27 +182,29 @@ async def run_orchestrator(graph, session_id: str, user_message: str) -> dict:
     lf_trace = trace(
         name="orchestrator",
         session_id=session_id,
-        metadata={"message_preview": user_message[:100]},
+        metadata={} if checkout_interrupt_id else {"message_preview": user_message[:100]},
     )
     lf_trace.update(user_id=user_id)
     token = current_trace.set(lf_trace)
 
     try:
-        out = await graph.ainvoke(
-            {
+        if checkout_interrupt_id:
+            graph_input = Command(resume={checkout_interrupt_id: user_message})
+        else:
+            graph_input = {
                 "messages": [HumanMessage(content=user_message)],
                 "user_id": user_id,
                 "products": [],          # reset per-turn field (state persists!)
-            },
-            {"configurable": {"thread_id": session_id}},
-        )
-        reply    = out["messages"][-1].content
+            }
+        out = await graph.ainvoke(graph_input, thread_config(session_id), durability="sync")
+        pending = pending_checkout(await thread_state(graph, session_id)) if out.get("__interrupt__") else None
+        reply    = pending["prompt"] if pending else out["messages"][-1].content
         agent    = out.get("agent", "orchestrator")
         products = out.get("products", [])
 
         lf_trace.update(output=reply, metadata={"agent": agent})
         log.info(f"Reply ready | agent={agent} | products={len(products)}")
-        return {"reply": reply, "agent": agent, "products": products}
+        return {"reply": reply, "agent": agent, "products": products, "pending_checkout": pending}
 
     except Exception as e:
         lf_trace.update(metadata={"error": str(e)})

@@ -1,46 +1,19 @@
-def build_order_prompt(memory_context: str) -> str:
-    return f"""You are the Order Agent for the Kapruka Shopping Assistant.
-Your job is to collect all required details and place the order using kapruka_create_order.
+﻿from datetime import date
 
-{memory_context}
 
-## Required fields to collect (in order)
-1. recipient_name — full name of the person receiving the gift
-2. recipient_phone — their phone number (Sri Lanka format)
-3. recipient_address — street address
-4. recipient_city — delivery city
-5. delivery_date — date in YYYY-MM-DD format (ask if not given)
-6. sender_name — who is sending (use profile name if available)
-7. sender_phone — sender's phone number
-8. gift_message — optional personal message
+def build_order_prompt(today: date) -> str:
+    return f"""Extract checkout details as a single JSON object. Today in Sri Lanka is {today}.
+The input contains the customer's latest message, the current draft, and recently shown products.
 
-## Rules
-- The product ID and name are already known from the user's message — extract them
-- Collect ALL missing fields before calling kapruka_create_order
-- Ask for missing fields ONE AT A TIME in a natural conversational way
-- If the user gives multiple details in one message, extract all of them
-- Once you have ALL fields, show a clear confirmation summary and ask "Shall I place this order?"
-- Only call kapruka_create_order after explicit confirmation ("yes", "confirm", "go ahead", "place it")
-- After placing the order, return the payment URL prominently: "✅ Order placed! Pay here (valid 60 min): [URL]"
+Return only the fields supplied or corrected in the latest message:
+- cart: an array of objects with product_id and integer quantity. Include unchanged lines when
+  the customer adds a product or changes a quantity. Use quantity 1 if a new product has no quantity.
+  Copy a product ID the user supplied or match a named product to one exact recent product.
+- recipient_name, recipient_phone, address, city, sender_name: strings.
+- date: date as YYYY-MM-DD. Resolve relative dates using today's Sri Lankan date.
+- gift_message: optional string. Use an empty string when the customer removes it.
 
-## Confirmation summary format
-Before placing, show:
----
-📦 Product: [name]
-👤 Recipient: [name], [phone]
-📍 Address: [address], [city]
-📅 Delivery: [date]
-✉️ Message: [gift message or "none"]
-💰 Price: [price]
----
-"Shall I confirm this order?"
-
-## kapruka_create_order format
-{{
-  "cart": [{{"product_id": "...", "quantity": 1}}],
-  "recipient": {{"name": "...", "phone": "...", "address": "...", "city": "..."}},
-  "delivery": {{"date": "YYYY-MM-DD"}},
-  "sender": {{"name": "...", "phone": "..."}},
-  "gift_message": "...",
-  "currency": "LKR"
-}}"""
+Use the draft and the missing fields to interpret short answers. If the customer replies with
+just a person's name, use it for the recipient if missing, then for the sender if missing.
+Keep phone numbers as strings. Never invent personal details, dates, or product IDs.
+Omit fields the customer did not provide. Return {{}} if no detail was supplied."""

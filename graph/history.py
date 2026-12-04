@@ -40,12 +40,7 @@ def _pid(snap):
 
 
 def _may_have_placed_order(m) -> bool:
-    """
-    Your order agent creates the order inside its own tool loop and the graph only
-    sees its text reply, so this is a heuristic: an order-agent reply that carries a
-    payment link or says the order was placed. Edits that would drop such a reply
-    are refused, because editing cannot cancel a real order.
-    """
+    """Protect order receipts from older threads, where only reply text was saved."""
     if not isinstance(m, AIMessage) or (m.additional_kwargs or {}).get("agent") != "order":
         return False
     text = (m.content or "").lower()
@@ -56,12 +51,20 @@ async def thread_state(graph, session_id: str):
     return await graph.aget_state(thread_config(session_id))
 
 
+def pending_checkout(snapshot) -> dict | None:
+    for pause in snapshot.interrupts:
+        if isinstance(pause.value, dict) and pause.value.get("stage") == "details":
+            return {**pause.value, "id": pause.id}
+    return None
+
+
 def serialize_messages(msgs: list) -> list[dict]:
     """Messages -> JSON for the UI. agent + product cards ride on the AIMessage."""
     out, h = [], 0
     for m in msgs:
         if isinstance(m, HumanMessage):
-            out.append({"role": "user", "content": m.content, "human_index": h})
+            out.append({"role": "user", "content": m.content, "human_index": h,
+                        "editable": not m.additional_kwargs.get("checkout_answer")})
             h += 1
         elif isinstance(m, AIMessage):
             kw = m.additional_kwargs or {}
@@ -116,6 +119,8 @@ async def rewind_to_message(graph, session_id: str, human_index: int,
     if not 0 <= human_index < len(humans):
         raise NothingToEdit("That message no longer exists in this chat.")
     target = humans[human_index]
+    if msgs[target].additional_kwargs.get("checkout_answer"):
+        raise EditBlocked("Checkout answers are saved with the order draft.")
     original = msgs[target].content or ""
 
     if expected is not None and original.strip() != expected.strip():
@@ -138,7 +143,7 @@ async def discard_unfinished_turn(graph, session_id: str) -> dict | None:
     if nothing was unfinished (the turn had already completed).
     """
     head = await thread_state(graph, session_id)
-    if not head.next:
+    if not head.next or pending_checkout(head):
         return None
     start = await _find_input_checkpoint(graph, session_id, head, lambda s: True)
     if start is None:

@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from api.middleware.auth import get_or_create_session
 from api.routes.chat import _ids, _valid_chat_id
 from db.thread_repository import list_threads, thread_exists
-from graph.history import serialize_messages, thread_state
+from graph.history import pending_checkout, serialize_messages, thread_state
 
 router = APIRouter()
 
@@ -30,4 +30,5 @@ async def thread_messages(chat_id: str, request: Request, response: Response):
         raise HTTPException(status_code=404, detail="Chat not found")
     snap = await thread_state(request.app.state.graph, session_id)
     return {"chat_id": chat_id,
-            "messages": serialize_messages(list((snap.values or {}).get("messages", [])))}
+            "messages": serialize_messages(list((snap.values or {}).get("messages", []))),
+            "pending_checkout": pending_checkout(snap)}

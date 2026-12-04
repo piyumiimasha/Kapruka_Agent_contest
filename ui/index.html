@@ -253,6 +253,7 @@ const API = 'http://localhost:8000';
 let _currentProduct = null;
 let _currentChatId  = null;     // = the LangGraph thread; new per chat
 let _busy = false;              // a request is in flight
+let _pendingCheckout = null;
 let _refreshT = null;
 let _toastT = null;
 
@@ -289,6 +290,7 @@ function welcomeHTML() {
 function startNewChat() {
   if (_busy) return;
   _currentChatId = crypto.randomUUID();      // new chat_id -> new thread
+  _pendingCheckout = null;
   document.getElementById('chat-area').innerHTML = welcomeHTML();
   highlightActiveThread();
   closeSidebar();
@@ -370,7 +372,7 @@ function escapeHtml(t) {
 }
 function chatArea() { return document.getElementById('chat-area'); }
 
-function appendMessage(role, text, agent) {
+function appendMessage(role, text, agent, editable = true) {
   const welcome = document.getElementById('welcome');
   if (welcome) welcome.remove();
   const div  = document.createElement('div');
@@ -386,10 +388,12 @@ function appendMessage(role, text, agent) {
     // position among the user's messages = what the server edits by
     div.dataset.hi = String(chatArea().querySelectorAll('.message.user').length);
     div.dataset.text = text;
-    const eb = document.createElement('button');
-    eb.className = 'edit-btn'; eb.textContent = '✎ Edit'; eb.title = 'Edit this message and resend';
-    eb.onclick = () => startEdit(div);
-    div.appendChild(eb);
+    if (editable) {
+      const eb = document.createElement('button');
+      eb.className = 'edit-btn'; eb.textContent = '✎ Edit'; eb.title = 'Edit this message and resend';
+      eb.onclick = () => startEdit(div);
+      div.appendChild(eb);
+    }
   }
   chatArea().appendChild(div);
   chatArea().scrollTop = chatArea().scrollHeight;
@@ -449,6 +453,7 @@ function setBusy(b) {
   btn.classList.toggle('stop', b);                // while generating, the send button is the Stop button
   btn.innerHTML = b ? STOP_ICON : SEND_ICON;
   btn.title = b ? 'Stop generating' : 'Send';
+  btn.disabled = b && Boolean(_pendingCheckout);
   document.body.classList.toggle('busy', b);      // hides the Edit buttons
   document.getElementById('sb-new').disabled = b;
   if (!b) refreshThreads();
@@ -469,12 +474,14 @@ async function sendText(text, editInfo) {
   if (!getToken()) { document.getElementById('auth-overlay').style.display = 'flex'; return; }
   const input  = document.getElementById('message-input');
   const chatId = getChatId();
+  const pending = _pendingCheckout;
 
   setBusy(true);
-  const userEl = appendMessage('user', text);
+  const userEl = appendMessage('user', text, null, !pending);
   appendTyping();
   try {
     const body = { message: text, chat_id: chatId };
+    if (pending) body.checkout_interrupt_id = pending.id;
     if (editInfo) { body.edit_human_index = editInfo.index; body.edit_original = editInfo.original; }
     const res = await fetch(`${API}/api/chat/`, {
       method: 'POST', headers: authHeaders(), body: JSON.stringify(body),
@@ -492,21 +499,28 @@ async function sendText(text, editInfo) {
       toast('Stopped. Your message is back in the box.');
       return;
     }
-    if (editInfo && (res.status === 404 || res.status === 409)) {
-      toast(data.detail || 'That message can no longer be edited.');
+    if (res.status === 409 || (editInfo && res.status === 404)) {
+      userEl.remove();
+      toast(data.detail || 'The chat has changed. Please try again.');
       await loadConversation(chatId);              // show what the server really has
       return;
     }
     if (!res.ok) {
       appendMessage('bot', `Error: ${data.message || data.error || data.detail || 'Something went wrong'}`);
     } else {
+      _pendingCheckout = data.pending_checkout || null;
       if (data.reply) appendMessage('bot', data.reply, data.agent);
       if (data.products && data.products.length) renderProductCards(data.products);
       updateRateBar(data.rate_limits);
     }
   } catch {
     removeTyping();
-    appendMessage('bot', 'Could not reach the server. Please try again.');
+    if (pending) {
+      await loadConversation(chatId);
+      toast('Could not reach the server. Check the current prompt before retrying.');
+    } else {
+      appendMessage('bot', 'Could not reach the server. Please try again.');
+    }
   } finally {
     setBusy(false);
     input.focus();
@@ -533,6 +547,7 @@ function toast(msg) {
 // ── Edit a message (time travel) ───────────────────────────────────────────
 function startEdit(msgEl) {
   if (_busy) { toast('Wait for the reply, or press Stop.'); return; }
+  if (_pendingCheckout) { toast('Finish collecting order details before editing messages.'); return; }
   const bubble   = msgEl.querySelector('.msg-bubble');
   const original = msgEl.dataset.text || '';
   const idx      = parseInt(msgEl.dataset.hi, 10);
@@ -621,12 +636,14 @@ function renderConversation(data) {
   area.innerHTML = '';
   (data.messages || []).forEach(m => {
     if (m.role === 'user') {
-      appendMessage('user', m.content);
+      appendMessage('user', m.content, null, m.editable !== false);
     } else {
       appendMessage('bot', m.content, m.agent);
       if (m.products && m.products.length) renderProductCards(m.products);
     }
   });
+  _pendingCheckout = data.pending_checkout || null;
+  if (_pendingCheckout) appendMessage('bot', _pendingCheckout.prompt, 'order');
   if (!area.children.length) area.innerHTML = welcomeHTML();
   area.scrollTop = area.scrollHeight;
 }
@@ -721,6 +738,7 @@ function populateModal(p) {
 
 function startOrder() {
   if (!_currentProduct || _busy) return;
+  if (_pendingCheckout) { toast('This chat already has an order draft.'); return; }
   const p = _currentProduct;
   closeModal();
   const msg = `I want to order the "${p.name}"${p.id ? ` (ID: ${p.id})` : ''}. It costs ${p.price || 'LKR'}. Please help me place this order.`;

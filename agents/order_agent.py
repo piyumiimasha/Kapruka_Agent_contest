@@ -1,55 +1,17 @@
 import json
 import re
+from datetime import date
+
 from groq import AsyncGroq
 from config.settings import settings
 from prompts.order_prompt import build_order_prompt
-from prompts.episode_summary_prompt import build_episode_summary_prompt
-from kapruka_mcp.tools.create_order import create_order
 from kapruka_mcp.tools.track_order import track_order
-from memory.episodic_memory import record_episode
 from utils.logger import get_logger
 
 log = get_logger("OrderAgent")
 groq = AsyncGroq(api_key=settings.groq_api_key)
 
 TOOLS = [
-    {"type": "function", "function": {
-        "name": "kapruka_create_order",
-        "description": "Create a guest checkout order on Kapruka. Only call after explicit user confirmation.",
-        "parameters": {"type": "object", "required": ["cart", "recipient", "delivery", "sender"], "properties": {
-            "cart": {
-                "type": "array",
-                "items": {"type": "object", "properties": {
-                    "product_id": {"type": "string"},
-                    "quantity":   {"type": "integer"},
-                }},
-            },
-            "recipient": {
-                "type": "object",
-                "properties": {
-                    "name":    {"type": "string"},
-                    "phone":   {"type": "string"},
-                    "address": {"type": "string"},
-                    "city":    {"type": "string"},
-                },
-            },
-            "delivery": {
-                "type": "object",
-                "properties": {
-                    "date": {"type": "string", "description": "YYYY-MM-DD format"},
-                },
-            },
-            "sender": {
-                "type": "object",
-                "properties": {
-                    "name":  {"type": "string"},
-                    "phone": {"type": "string"},
-                },
-            },
-            "gift_message": {"type": "string"},
-            "currency":     {"type": "string", "enum": ["LKR", "USD"]},
-        }},
-    }},
     {"type": "function", "function": {
         "name": "kapruka_track_order",
         "description": "Track an existing Kapruka order by order number.",
@@ -102,38 +64,36 @@ def _clean_history_for_groq(history: list[dict]) -> list[dict]:
     return clean
 
 
-async def _summarize_order(order_args: dict, conversation_history: list[dict]) -> str:
-    try:
-        response = await groq.chat.completions.create(
-            model=settings.groq_agent_model,
-            max_tokens=150,
-            messages=[{
-                "role": "user",
-                "content": build_episode_summary_prompt(order_args, conversation_history),
-            }],
-        )
-        summary = response.choices[0].message.content.strip()
-        log.info(f"Order summary: {summary[:80]}")
-        return summary
-    except Exception as e:
-        log.warning(f"Summarization failed: {e}")
-        return (
-            f"Ordered {len(order_args['cart'])} item(s) for "
-            f"{order_args['recipient']['name']} in "
-            f"{order_args['recipient']['city']}."
-        )
+async def extract_checkout_details(message: str, draft: dict, products: list, today: date) -> dict:
+    response = await groq.chat.completions.create(
+        model=settings.groq_orchestrator_model,
+        max_tokens=settings.groq_max_tokens,
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": build_order_prompt(today)},
+            {"role": "user", "content": json.dumps({
+                "message": message, "draft": draft, "recent_products": products,
+            }, ensure_ascii=False)},
+        ],
+    )
+    details = json.loads(response.choices[0].message.content or "{}")
+    if not isinstance(details, dict):
+        raise ValueError("Checkout extraction must return a JSON object")
+    return details
 
 
 async def run_order_agent(
     user_message: str,
     conversation_history: list[dict],
     memory_context: str,
-    session_id: str,
-    user_id: str,
     lf_trace=None,
 ) -> str:
+    """Look up an existing order through the tracking tool."""
     log.info(f"Order agent invoked: {user_message[:60]}")
-    system = build_order_prompt(memory_context)
+    system = f"""Help the customer track an existing Kapruka order.
+Use kapruka_track_order when the order number is known. Otherwise ask for it.
+Base any status you report on the tracking tool's response.
+{memory_context}"""
 
     # Clean history to avoid function_call=null errors
     clean_history = _clean_history_for_groq(conversation_history)
@@ -143,7 +103,6 @@ async def run_order_agent(
         {"role": "user", "content": user_message},
     ]
 
-    order_args = None
     loop_count = 0
     MAX_LOOPS  = 6
 
@@ -176,7 +135,6 @@ async def run_order_agent(
                 },
             )
 
-        # No tool call — conversational response (collecting details or confirmation)
         if choice.finish_reason != "tool_calls":
             log.info("Order agent — conversational response")
             break
@@ -199,10 +157,7 @@ async def run_order_agent(
             ) if lf_trace else None
 
             try:
-                if call.function.name == "kapruka_create_order":
-                    result     = await create_order(**args)
-                    order_args = args
-                elif call.function.name == "kapruka_track_order":
+                if call.function.name == "kapruka_track_order":
                     result = await track_order(args["order_number"])
                 else:
                     raise ValueError(f"Unknown tool: {call.function.name}")
@@ -241,23 +196,5 @@ async def run_order_agent(
         messages.append(assistant_payload)
         messages.extend(tool_results)
 
-    reply = response.choices[0].message.content or "I'm ready to help place your order."
-
-    # Save episode after successful order
-    if order_args and user_id:
-        summary = await _summarize_order(order_args, conversation_history)
-        await record_episode(
-            user_id, summary,
-            metadata={
-                "city":         order_args["recipient"]["city"],
-                "date":         order_args["delivery"]["date"],
-                "recipient":    order_args["recipient"]["name"],
-                "item_count":   len(order_args["cart"]),
-                "gift_message": order_args.get("gift_message", ""),
-                "currency":     order_args.get("currency", "LKR"),
-                "outcome":      "order_placed",
-            },
-        )
-
     log.info("Order agent done")
-    return reply
+    return response.choices[0].message.content or "What is your Kapruka order number?"

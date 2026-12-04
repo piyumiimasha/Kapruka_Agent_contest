@@ -9,7 +9,6 @@ from langchain_core.runnables import RunnableConfig
 
 from config.settings import settings
 from graph.context import current_trace
-from graph.runs import protected
 from graph.state import AgentState
 from utils.intent_classifier import classify_intent
 from utils.logger import get_logger
@@ -159,12 +158,10 @@ async def delivery(state: AgentState, config: RunnableConfig):
 
 
 async def order(state: AgentState, config: RunnableConfig):
-    # The order agent can place a real order inside its tool loop: refuse "Stop" meanwhile.
-    with protected(_thread_id(config)), _span("agent-order", agent="order") as lf:
+    with _span("agent-order", agent="order") as lf:
         reply = await run_order_agent(
             _latest_text(state), _history(state),
-            state.get("memory_context", ""),
-            _thread_id(config), state["user_id"], lf,
+            state.get("memory_context", ""), lf,
         )
     return {
         "messages": [_ai(reply, "order")],

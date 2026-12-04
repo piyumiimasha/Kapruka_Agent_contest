@@ -1,10 +1,9 @@
 import json
-import re
 
 from groq import AsyncGroq
 from config.settings import settings
 from prompts.delivery_prompts import build_delivery_prompt
-from kapruka_mcp.tools.list_delivery_cities import list_delivery_cities
+from kapruka_mcp.tools.list_delivery_cities import city_options, list_delivery_cities
 from kapruka_mcp.tools.check_delivery import check_delivery
 from utils.logger import get_logger
 
@@ -154,11 +153,10 @@ async def run_delivery_agent(
             if name == "kapruka_check_delivery":
                 return _delivery_reply(result, args.get("product_id"))
 
-            text = result.get("text") if isinstance(result, dict) else None
-            if not isinstance(text, str) or text.startswith("Error ("):
+            try:
+                matches = city_options(result)
+            except ValueError:
                 return LOOKUP_FAILED
-            # City search returns one markdown bullet per canonical city.
-            matches = re.findall(r"^\s*-\s+\*\*(.+?)\*\*", text, re.MULTILINE)
             query = str(args.get("query") or "").strip().casefold()
             canonical_city = next((city for city in matches if city.casefold() == query), None)
             if len(matches) == 1:
