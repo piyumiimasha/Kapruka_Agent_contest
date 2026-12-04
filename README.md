@@ -52,12 +52,6 @@ The boxes name the registered nodes. The diamond shows the decision shared by `s
 
 An interrupt pauses execution before its node finishes. The app saves the pause and draft in the PostgreSQL checkpointer. The chat API checks the interrupt ID and resumes the same thread with `Command(resume=...)`. LangGraph reruns the paused node from its beginning, and `interrupt()` returns the supplied text or action. Once the node returns its state update, the conditional edge reads the updated state and chooses the next node. [Checkpoint setup](api/main.py) · [Resume logic](agents/orchestrator.py)
 
-### Draft collection diagram
-
-This snapshot shows intent routing and the checklist loop through the point where the draft is ready for review.
-
-![LangGraph intent routing and checkout checklist loop](docs/images/mermaid-diagram.png)
-
 ### Run the workflow tests
 
 ```sh
