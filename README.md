@@ -1,6 +1,80 @@
-# Kapruka_Agent_contest
+# Kapruka Agent Contest
 
-A shopping assistant for browsing Kapruka products, checking delivery availability, placing orders after customer approval, and tracking existing orders.
+A chat-based shopping assistant for browsing Kapruka products, checking delivery availability, placing orders after customer approval, and tracking existing orders. The browser UI is served by FastAPI. LangGraph manages conversation state and checkout, while the Kapruka MCP server provides catalog, delivery, and order tools.
+
+## What you can do
+
+- Search the catalog, browse categories, and open product cards.
+- Check delivery for a city, date, and known product. The assistant asks for a specific area when a city search is ambiguous.
+- Start checkout from a product card or an order request. Supply details over several messages, then review, change, cancel, or approve the draft.
+- Open the Kapruka payment link after a confirmed order and track an existing order by order number.
+- Register or sign in, switch between chats, and reopen saved conversations or pending checkout prompts.
+- Stop an eligible response or edit an earlier message to continue from that point in the conversation.
+
+## Local setup
+
+### Prerequisites
+
+- Python 3.11 and a PostgreSQL database with SSL and the `vector` extension available.
+- A Groq API key for chat and extraction, an OpenRouter API key for memory embeddings, and a JWT signing secret for local sessions.
+- Langfuse project credentials if you want to receive the OpenTelemetry traces.
+
+### Install the runtime
+
+From the repository root, create a virtual environment and install the runtime versions used for this project. This setup uses HTTPX for MCP and installs the OpenTelemetry exporter directly. The older pins in [requirements.txt](requirements.txt) differ from this runtime.
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install `
+  "fastapi==0.111.0" "uvicorn[standard]==0.30.1" "groq==0.9.0" "httpx==0.27.0" `
+  "asyncpg==0.29.0" "psycopg[binary,pool]==3.2.3" "psycopg-pool==3.3.3" `
+  "langgraph==1.2.20" "langgraph-checkpoint-postgres==3.2.0" `
+  "python-jose[cryptography]==3.3.0" "cryptography==42.0.8" `
+  "pydantic==2.7.4" "pydantic-settings==2.15.0" "python-dotenv==1.0.1" `
+  "opentelemetry-sdk==1.44.0" "opentelemetry-exporter-otlp-proto-http==1.44.0"
+```
+
+On macOS or Linux, create the environment with `python3.11 -m venv .venv`, use `.venv/bin/python`, and replace the PowerShell line continuations with backslashes.
+
+### Configure the app
+
+Create a `.env` in the repository root with your own values. The first four settings are required when the app imports its configuration.
+
+```dotenv
+GROQ_API_KEY=replace-me
+OPENROUTER_API_KEY=replace-me
+DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=require
+JWT_SECRET=replace-with-a-random-secret
+```
+
+| Optional settings | Purpose |
+| --- | --- |
+| `GROQ_ORCHESTRATOR_MODEL`, `GROQ_AGENT_MODEL` | Override the Groq models used for routing, extraction, and agent replies. |
+| `OPENROUTER_BASE_URL`, `OPENROUTER_EMBEDDING_MODEL` | Configure embeddings. The database schema expects 1,536 dimensions. |
+| `KAPRUKA_MCP_BASE_URL`, `KAPRUKA_DEFAULT_CURRENCY` | Override the MCP base URL or the default checkout currency, LKR. |
+| `RATE_LIMIT_REQUESTS_PER_MINUTE`, `RATE_LIMIT_CREATE_ORDER_PER_HOUR` | Set the app's per-process limits, which default to 60 requests per minute and 30 order submissions per hour. |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | Set the credentials and host for OpenTelemetry trace export. |
+
+See [settings.py](config/settings.py) for the remaining defaults.
+
+### Initialize PostgreSQL and run the server
+
+1. In your database SQL editor, enable pgvector with `CREATE EXTENSION IF NOT EXISTS vector;` or ask your database administrator to enable it.
+2. Run the four SQL blocks from [db/schema.py](db/schema.py) in order. They create `auth_users`, `user_profiles`, `episodes`, and `conversation_logs`. Use the SQL blocks directly because [db/migrate.py](db/migrate.py) currently imports a `SCHEMA_SQL` symbol that the schema module does not export.
+3. Start FastAPI. It creates the chat sidebar table and the LangGraph checkpoint tables at startup.
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+
+Open [the chat UI](http://localhost:8000/) or [the interactive API docs](http://localhost:8000/docs). The bundled UI targets `http://localhost:8000`. Run a single server worker for local use because the in-flight checkout guard is held in process memory. [App startup](api/main.py) · [Run guard](graph/runs.py)
+
+## Try the assistant
+
+1. Register or sign in, then ask for a product such as “Show me birthday cakes under LKR 3,000.”
+2. Ask a delivery question such as “Can you deliver to Kandy tomorrow?” Include a product ID when you want to check a specific item.
+3. Start a draft from a product card and reply to the checkout checklist. You can reopen the chat and continue from its saved prompt.
+4. Review the summary. **Change details** returns to the checklist. **Cancel** clears the draft. **Place order** submits the reviewed details to the configured Kapruka server. If Kapruka confirms the order, the chat shows a payment link.
 
 ## LangGraph workflow
 
@@ -44,6 +118,8 @@ flowchart TD
 
 The boxes name the registered nodes. The diamond shows the decision shared by `start_checkout` and `update_checkout`. Dashed arrows show the pause and resume across chat requests. [Graph wiring](graph/builder.py)
 
+The [draft-collection PNG](docs/images/mermaid-diagram.png) shows the first pause and the checklist loop.
+
 ### How checkout pauses and routes
 
 1. **Collect details.** `start_checkout` initializes the draft. `collect_checkout` builds a checklist of missing details and calls `interrupt()`. On resume, the interrupt returns the customer's text. `update_checkout` validates the extracted fields and saves them to the draft. For example, a reply containing only a recipient name removes that item from the next checklist. [Checkout nodes](graph/checkout.py)
@@ -52,10 +128,47 @@ The boxes name the registered nodes. The diamond shows the decision shared by `s
 
 An interrupt pauses execution before its node finishes. The app saves the pause and draft in the PostgreSQL checkpointer. The chat API checks the interrupt ID and resumes the same thread with `Command(resume=...)`. LangGraph reruns the paused node from its beginning, and `interrupt()` returns the supplied text or action. Once the node returns its state update, the conditional edge reads the updated state and chooses the next node. [Checkpoint setup](api/main.py) · [Resume logic](agents/orchestrator.py)
 
-### Run the workflow tests
+## Project structure
+
+| Path | Responsibility |
+| --- | --- |
+| [api/](api/) | FastAPI startup, authentication, chat requests, saved threads, and Stop. |
+| [graph/](graph/) | Graph routing, per-chat state, checkout interrupts, placement, and checkpoint history. |
+| [agents/](agents/) and [prompts/](prompts/) | Groq agents and prompts for discovery, delivery, routing, tracking, and detail extraction. |
+| [kapruka_mcp/](kapruka_mcp/) | HTTP transport, rate limits, and tools for catalog, delivery, placement, and tracking. |
+| [db/](db/) and [memory/](memory/) | PostgreSQL repositories, user profiles, conversation logs, and embedding-backed memory. |
+| [ui/index.html](ui/index.html) | Browser chat, product cards, saved threads, review controls, and payment links. |
+| [test/](test/) | Automated tests and the interactive MCP notebook. |
+
+Each chat has its own checkpointed transcript and checkout draft. User profiles and past order episodes can inform later chats for the same account. The chat list stores titles separately and loads the conversation from its checkpoint when opened. [Memory context](memory/memory_injector.py) · [Saved chats](api/routes/threads.py)
+
+## API overview
+
+Registration and login return a token. Use it as `Authorization: Bearer <token>` to keep API requests and saved chats associated with the same account.
+
+| Method and route | Purpose |
+| --- | --- |
+| `GET /health` | Report server status. |
+| `POST /api/auth/register` | Create an account with `name`, `email`, and `password`. |
+| `POST /api/auth/login` | Sign in with `email` and `password`. |
+| `POST /api/chat/` | Send a `message` and optionally an existing `chat_id`. |
+| `POST /api/chat/stop` | Stop an eligible in-progress response for a `chat_id`. |
+| `GET /api/chat/status` | Read the current session and rate-limit status. |
+| `GET /api/threads` | List saved chats for the account. |
+| `GET /api/threads/{chat_id}/messages` | Load messages, product cards, payment links, and the current checkout prompt. |
+
+Keep the returned `chat_id` when sending a follow-up. If the response contains `pending_checkout`, send its `id` back as `checkout_interrupt_id`. At the review stage, send the selected `checkout_action` of `confirm`, `change`, or `cancel`. A stale prompt returns HTTP 409, so the client can reload the current thread state. [Chat API](api/routes/chat.py) · [Thread API](api/routes/threads.py)
+
+## Verification
 
 ```sh
 python -m unittest discover -s test -v
 ```
 
 The tests use mocked services to verify delivery, partial checkout replies, restored prompts, approval, payment links, and failure handling. [Delivery tests](test/test_delivery.py) · [Checkout tests](test/test_checkout.py) · [Order tool tests](test/test_order_mcp.py)
+
+Run the command with the virtual environment's Python. The suite loads the app settings on import, so it still needs the required settings above. Placeholder values suffice for the mocked tests. The [MCP notebook](test/test_mcp.ipynb) is for manual checks against the configured server. Its live order cell is disabled by default.
+
+## License
+
+Distributed under the [MIT License](LICENSE).
