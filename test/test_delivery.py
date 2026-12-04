@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -67,24 +68,69 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             "city": "Kandy", "checked_date": "2035-12-05", "available": False,
             "reason": "Slots are full.", "next_available_date": "2035-12-06",
         }
-        reply = await delivery_agent.run_delivery_agent("Can you deliver to Galagedara?", [], "")
+        reply = await delivery_agent.run_delivery_agent("Can you deliver to Galagedara on 2035-12-05?", [], "")
         self.assertIn("Delivery is unavailable to Kandy on 2035-12-05.", reply)
         self.assertIn("Slots are full. Next available date: 2035-12-06.", reply)
 
     async def test_ambiguous_city_asks_which_area_before_checking(self):
-        self.completions.return_value = tool_reply("kapruka_list_delivery_cities", query="Colombo")
         self.city_lookup.return_value = {"text": "- **Colombo 01**\n- **Colombo 02**"}
         reply = await delivery_agent.run_delivery_agent("Can you deliver to Colombo?", [], "")
         self.assertIn("Colombo 01, Colombo 02", reply)
         self.assertTrue(reply.endswith("?"))
         self.delivery_check.assert_not_awaited()
+        self.completions.assert_not_awaited()
 
     async def test_tool_failure_reports_that_delivery_could_not_be_verified(self):
         self.lookup_then_check()
         self.delivery_check.side_effect = TimeoutError("MCP timed out")
         with self.assertLogs("DeliveryAgent", level="WARNING"):
-            reply = await delivery_agent.run_delivery_agent("Can you deliver to Galagedara?", [], "")
+            reply = await delivery_agent.run_delivery_agent("Can you deliver to Galagedara tomorrow?", [], "")
         self.assertEqual(reply, "I couldn't verify delivery right now. Please try again.")
+
+    async def test_city_only_questions_check_today_without_waiting_for_the_model(self):
+        for city in ("Kandy", "Gampaha", "Colombo 03"):
+            with self.subTest(city=city), patch.object(
+                delivery_agent, "sri_lanka_today", return_value=date(2035, 12, 4),
+            ):
+                self.city_lookup.reset_mock()
+                self.delivery_check.reset_mock()
+                self.city_lookup.return_value = {"text": f"- **{city}**"}
+                self.delivery_check.return_value = {
+                    "city": city, "checked_date": "2035-12-04", "available": True,
+                }
+                reply = await delivery_agent.run_delivery_agent(f"can you deliver to {city.lower()}", [], "")
+                self.assertEqual(reply, f"Delivery is available to {city} on 2035-12-04.")
+                self.city_lookup.assert_awaited_once_with(query=city.lower())
+                self.delivery_check.assert_awaited_once_with(
+                    city=city, delivery_date="2035-12-04", response_format="json",
+                )
+        self.completions.assert_not_awaited()
+
+    async def test_tool_call_without_date_checks_today_for_the_requested_product(self):
+        self.completions.side_effect = [
+            tool_reply("kapruka_list_delivery_cities", query="Kandy"),
+            tool_reply("kapruka_check_delivery", city="Kandy", product_id="FLOWER123"),
+        ]
+        self.delivery_check.return_value = {
+            "city": "Kandy", "checked_date": "2035-12-04",
+            "available": True, "item_deliverable": True,
+        }
+        with patch.object(delivery_agent, "sri_lanka_today", return_value=date(2035, 12, 4)):
+            await delivery_agent.run_delivery_agent("Can you deliver FLOWER123 to Kandy?", [], "")
+        self.delivery_check.assert_awaited_once_with(
+            city="Kandy", delivery_date="2035-12-04", product_id="FLOWER123", response_format="json",
+        )
+
+    async def test_city_only_reply_suggests_next_date_without_claiming_a_booking(self):
+        self.delivery_check.return_value = {
+            "city": "Kandy", "checked_date": "2035-12-04", "available": False,
+            "reason": "We've scheduled your delivery for tomorrow. Today's slots for Kandy are full",
+            "next_available_date": "2035-12-05",
+        }
+        reply = await delivery_agent.run_delivery_agent("can you deliver to kandy", [], "")
+        self.assertIn("Today's slots for Kandy are full.", reply)
+        self.assertIn("Next available date: 2035-12-05.", reply)
+        self.assertNotIn("scheduled", reply)
 
     async def test_product_scope_is_required_for_a_product_specific_answer(self):
         self.lookup_then_check(product_id="UNKNOWN123")

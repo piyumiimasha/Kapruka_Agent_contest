@@ -1,8 +1,9 @@
 import json
+import re
 
 from groq import AsyncGroq
 from config.settings import settings
-from prompts.delivery_prompts import build_delivery_prompt
+from prompts.delivery_prompts import build_delivery_prompt, sri_lanka_today
 from kapruka_mcp.tools.list_delivery_cities import city_options, list_delivery_cities
 from kapruka_mcp.tools.check_delivery import check_delivery
 from utils.logger import get_logger
@@ -11,6 +12,23 @@ log = get_logger("DeliveryAgent")
 groq = AsyncGroq(api_key=settings.groq_api_key)
 
 LOOKUP_FAILED = "I couldn't verify delivery right now. Please try again."
+CITY_ONLY_QUESTION = re.compile(
+    r"\s*(?:can|could|do|will|would) you deliver (?:to|in) "
+    r"(?P<city>[^\W\d_]+(?:[ '\-’]+[^\W\d_]+)*(?: [0-9]{1,2})?)\s*[?.!]?\s*",
+    re.IGNORECASE,
+)
+DATE_OR_CONTEXT = re.compile(
+    r"\b(?:today|tomorrow|yesterday|tonight|morning|afternoon|evening|"
+    r"weekend|next|this|on|by|at|before|after|for|with|and|me|my|our|here|there|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december)\b",
+    re.IGNORECASE,
+)
+BOOKING_CLAIM = re.compile(
+    r"\b(?:scheduled|rescheduled|booked|reserved) (?:your|the) delivery\b"
+    r"|\b(?:your|the) delivery (?:has been|is) (?:scheduled|rescheduled|booked|reserved)\b",
+    re.IGNORECASE,
+)
 
 TOOLS = [
     {"type": "function", "function": {
@@ -24,7 +42,7 @@ TOOLS = [
     {"type": "function", "function": {
         "name": "kapruka_check_delivery",
         "description": "Check delivery feasibility to a city on a date",
-        "parameters": {"type": "object", "required": ["city", "delivery_date"], "properties": {
+        "parameters": {"type": "object", "required": ["city"], "properties": {
             "city":          {"type": "string"},
             "delivery_date": {"type": "string"},
             "product_id":    {"type": "string"},
@@ -37,6 +55,8 @@ async def _dispatch(name: str, args: dict) -> dict:
     if name == "kapruka_list_delivery_cities":
         return await list_delivery_cities(**args)
     if name == "kapruka_check_delivery":
+        if not args.get("delivery_date"):
+            args = {**args, "delivery_date": sri_lanka_today().isoformat()}
         return await check_delivery(**args, response_format="json")
     raise ValueError(f"Unknown tool: {name}")
 
@@ -55,14 +75,54 @@ def _delivery_reply(result: dict, product_id: str | None) -> str:
         warning = result.get("perishable_warning")
         return f"{reply} {warning}" if warning else reply
     lines = [f"Delivery is unavailable to {city} on {checked_date}."]
-    if result.get("reason"):
-        lines.append(result["reason"])
+    reason = result.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        # Some unavailable results include storefront wording about scheduling.
+        # An availability lookup does not book anything.
+        for sentence in re.split(r"(?<=[.!?])\s+", reason.strip()):
+            if not BOOKING_CLAIM.search(sentence):
+                lines.append(sentence if sentence.endswith((".", "!", "?")) else sentence + ".")
     if result.get("next_available_date"):
         lines.append(f"Next available date: {result['next_available_date']}.")
     if result.get("deliverable_cities"):
         alternatives = ", ".join(result["deliverable_cities"][:5])
         lines.append(f"This item can be delivered to {alternatives}.")
     return " ".join(lines)
+
+
+def _resolve_city(query: str, matches: list[str]) -> str | None:
+    exact = next((city for city in matches if city.casefold() == query.casefold()), None)
+    return exact or (matches[0] if len(matches) == 1 else None)
+
+
+def _choose_city(matches: list[str]) -> str:
+    return "I found these delivery areas: " + ", ".join(matches) + ". Which one should I check?"
+
+
+async def _check_city_only(user_message: str) -> str | None:
+    match = CITY_ONLY_QUESTION.fullmatch(user_message)
+    if not match:
+        return None
+    query = match["city"]
+    if DATE_OR_CONTEXT.search(query):
+        return None
+
+    try:
+        matches = city_options(await list_delivery_cities(query=query))
+        city = _resolve_city(query, matches)
+        # A trailing number may be a day of the month. Only use this path when
+        # Kapruka lists the full name, such as Colombo 03.
+        if query[-1].isdigit() and (not city or city.casefold() != query.casefold()):
+            return None
+        if city:
+            result = await _dispatch("kapruka_check_delivery", {"city": city})
+            return _delivery_reply(result, None)
+        if matches:
+            return _choose_city(matches)
+    except Exception:
+        log.warning("City-only delivery lookup failed", exc_info=True)
+        return LOOKUP_FAILED
+    return None
 
 
 async def run_delivery_agent(
@@ -72,6 +132,10 @@ async def run_delivery_agent(
     lf_trace=None,
 ) -> str:
     log.info(f"Delivery agent invoked: {user_message[:60]}")
+    direct_reply = await _check_city_only(user_message)
+    if direct_reply is not None:
+        return direct_reply
+
     system = build_delivery_prompt(memory_context)
     messages = [
         {"role": turn["role"], "content": turn.get("content") or ""}
@@ -157,13 +221,11 @@ async def run_delivery_agent(
                 matches = city_options(result)
             except ValueError:
                 return LOOKUP_FAILED
-            query = str(args.get("query") or "").strip().casefold()
-            canonical_city = next((city for city in matches if city.casefold() == query), None)
-            if len(matches) == 1:
-                canonical_city = matches[0]
+            query = str(args.get("query") or "").strip()
+            canonical_city = _resolve_city(query, matches)
             if not canonical_city:
                 if matches:
-                    return "I found these delivery areas: " + ", ".join(matches) + ". Which one should I check?"
+                    return _choose_city(matches)
                 return "I couldn't find that delivery area. What city or suburb should I check?"
             messages.append({
                 "role": "tool",
