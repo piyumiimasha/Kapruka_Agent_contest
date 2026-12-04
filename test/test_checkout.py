@@ -13,6 +13,7 @@ from config.settings import settings
 from graph.builder import build_graph
 from graph.history import thread_config, thread_state
 from kapruka_mcp.mcp_client import RateLimitError
+from utils.reply_language import is_sinhala
 
 
 COMPLETE_DRAFT = {
@@ -69,6 +70,25 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         response = await self.send("I want to place an order.")
         self.assertEqual(response.status_code, 200)
         return response.json()["pending_checkout"]
+
+    async def test_sinhala_checkout_survives_a_numeric_reply_and_confirmation(self):
+        self.replace("graph.nodes._classify_with_llm", AsyncMock(return_value="order"))
+        self.extract.side_effect = [
+            {field: value for field, value in COMPLETE_DRAFT.items() if field != "recipient_phone"},
+            {"recipient_phone": COMPLETE_DRAFT["recipient_phone"]},
+        ]
+        self.city_lookup.return_value = {"text": "- **Kandy**"}
+
+        draft = (await self.send("මට ඇණවුමක් දාන්න ඕනේ.")).json()["pending_checkout"]
+        self.assertTrue(is_sinhala(draft["prompt"]))
+        review = (await self.send("0771234567", draft["id"])).json()["pending_checkout"]
+        self.assertTrue(is_sinhala(review["prompt"]))
+        self.assertIn("0771234567", review["prompt"])
+        self.assertTrue(all(is_sinhala(action["label"]) for action in review["actions"]))
+        approved = (await self.send(review["actions"][0]["label"], review["id"], "confirm")).json()
+        self.assertTrue(is_sinhala(approved["reply"]))
+        self.assertEqual(approved["checkout_url"], ORDER_RESULT["checkout_url"])
+        self.create_order.assert_awaited_once()
 
     async def test_partial_details_resume_after_reopening_the_chat(self):
         self.extract.side_effect = [

@@ -391,7 +391,7 @@ function appendMessage(role, text, agent, editable = true, checkoutUrl = null) {
     link.href = checkoutUrl;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
-    link.textContent = 'Pay on Kapruka';
+    link.textContent = /[\u0d85-\u0dc6]/.test(text) ? 'Kapruka හරහා ගෙවන්න' : 'Pay on Kapruka';
     div.querySelector('.msg-bubble').append(document.createElement('br'), link);
   }
   if (role === 'user') {

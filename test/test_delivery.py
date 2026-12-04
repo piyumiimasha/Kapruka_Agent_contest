@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from agents import delivery_agent
 from graph.nodes import classify
 from utils.intent_classifier import classify_intent
+from utils.reply_language import is_sinhala
 
 
 def tool_reply(name, **arguments):
@@ -131,6 +132,19 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Today's slots for Kandy are full.", reply)
         self.assertIn("Next available date: 2035-12-05.", reply)
         self.assertNotIn("scheduled", reply)
+
+    async def test_sinhala_delivery_question_gets_a_sinhala_answer_with_the_checked_date(self):
+        self.lookup_then_check()
+        self.delivery_check.return_value = {
+            "city": "Kandy", "checked_date": "2035-12-05", "available": False,
+            "next_available_date": "2035-12-06",
+        }
+        reply = await delivery_agent.run_delivery_agent("මහනුවරට කේක් එකක් බෙදාහරින්න පුළුවන්ද?", [], "")
+        self.assertTrue(is_sinhala(reply))
+        self.assertIn("Kandy", reply)
+        self.assertIn("2035-12-05", reply)
+        self.assertIn("2035-12-06", reply)
+        self.assertIn("සිංහල", self.completions.await_args_list[0].kwargs["messages"][0]["content"])
 
     async def test_product_scope_is_required_for_a_product_specific_answer(self):
         self.lookup_then_check(product_id="UNKNOWN123")
