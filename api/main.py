@@ -15,6 +15,7 @@ from graph.builder import build_graph
 from api.routes.chat import router as chat_router
 from api.routes.auth import router as auth_router
 from api.routes.threads import router as threads_router
+from api.routes.voice import router as voice_router, close_voice_sessions
 from kapruka_mcp.mcp_client import RateLimitError, McpError
 from config.settings import settings
 from utils.logger import get_logger
@@ -51,10 +52,12 @@ async def lifespan(app: FastAPI):
         f"model={settings.groq_orchestrator_model} | graph=ready"
     )
 
-    yield
-
-    await pg_pool.close()
-    await close_pool()
+    try:
+        yield
+    finally:
+        await close_voice_sessions()
+        await pg_pool.close()
+        await close_pool()
 
 
 app = FastAPI(title="Kapruka Agent", lifespan=lifespan)
@@ -69,6 +72,7 @@ app.add_middleware(
 app.include_router(chat_router, prefix="/api/chat")
 app.include_router(auth_router, prefix="/api/auth")
 app.include_router(threads_router, prefix="/api/threads")      # NEW
+app.include_router(voice_router, prefix="/api/voice")
 
 
 @app.get("/health")

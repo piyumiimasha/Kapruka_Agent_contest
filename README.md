@@ -67,7 +67,29 @@ See [settings.py](config/settings.py) for the remaining defaults.
 .\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open [the chat UI](http://localhost:8000/) or [the interactive API docs](http://localhost:8000/docs). The bundled UI targets `http://localhost:8000`. Run a single server worker for local use because the in-flight checkout guard is held in process memory. [App startup](api/main.py) · [Run guard](graph/runs.py)
+Open [the chat UI](http://localhost:8000/) or [the interactive API docs](http://localhost:8000/docs). The bundled UI uses the same origin as the API. Run a single server worker for local use because the in-flight checkout guard is held in process memory. [App startup](api/main.py) · [Run guard](graph/runs.py)
+
+### Enable LiveKit voice commands
+
+Install the optional LiveKit SDKs in the same Python environment as the app.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-voice.txt
+```
+
+Add your LiveKit project URL and credentials to `.env`, then restart FastAPI. For local development, you can also run `livekit-server --dev` and use `ws://127.0.0.1:7880`, `devkey`, and `secret` on the same computer. [LiveKit local setup](https://docs.livekit.io/transport/self-hosting/local/)
+
+```dotenv
+LIVEKIT_URL=wss://your-project.livekit.cloud
+LIVEKIT_API_KEY=replace-me
+LIVEKIT_API_SECRET=replace-me
+# Optional override
+GROQ_STT_MODEL=whisper-large-v3-turbo
+```
+
+Open the chat on localhost or HTTPS in a browser with microphone access. Sign in, press the microphone button, and say a command such as “Show me birthday cakes under 3,000 rupees.” Press the microphone again to finish, or let it stop after 30 seconds. Review the transcript in the message box and select **Send**. Use the checkout buttons to review any order draft.
+
+The browser sends the audio clip through a private LiveKit room. The app transcribes it using the existing `GROQ_API_KEY` and returns the transcript through the room. The browser loads the LiveKit client from jsDelivr when transcribing. [LiveKit byte streams](https://docs.livekit.io/transport/data/byte-streams/) · [Groq speech to text](https://console.groq.com/docs/speech-to-text)
 
 ## Try the assistant
 
@@ -154,6 +176,8 @@ Registration and login return a token. Use it as `Authorization: Bearer <token>`
 | `POST /api/chat/` | Send a `message` and optionally an existing `chat_id`. |
 | `POST /api/chat/stop` | Stop an eligible in-progress response for a `chat_id`. |
 | `GET /api/chat/status` | Read the current session and rate-limit status. |
+| `GET /api/voice/status` | Check whether LiveKit voice input is configured. |
+| `POST /api/voice/session` | Get a short-lived LiveKit token for one voice clip using a valid app session token. |
 | `GET /api/threads` | List saved chats for the account. |
 | `GET /api/threads/{chat_id}/messages` | Load messages, product cards, payment links, and the current checkout prompt. |
 

@@ -17,20 +17,24 @@ def create_token(session_id: str) -> str:
     )
 
 
-def get_or_create_session(request: Request, response: Response) -> str:
-    token = None
+def read_session_id(request: Request) -> str | None:
     auth = request.headers.get("Authorization", "")
-    if auth.startswith("Bearer "):
-        token = auth[7:]
-
-    if token:
+    if auth.startswith("Bearer ") and auth[7:]:
         try:
-            payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
-            session_id = payload["session_id"]
-            log.debug(f"Authenticated: {session_id}")
-            return session_id
+            payload = jwt.decode(auth[7:], settings.jwt_secret, algorithms=["HS256"])
+            session_id = payload.get("session_id")
+            if isinstance(session_id, str) and session_id:
+                log.debug(f"Authenticated: {session_id}")
+                return session_id
         except JWTError:
-            log.warning("Invalid token — issuing anonymous session")
+            log.warning("Invalid session token")
+    return None
+
+
+def get_or_create_session(request: Request, response: Response) -> str:
+    session_id = read_session_id(request)
+    if session_id is not None:
+        return session_id
 
     # Anonymous fallback
     session_id = str(uuid4())

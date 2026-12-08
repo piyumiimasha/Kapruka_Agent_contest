@@ -142,6 +142,13 @@ body.busy .edit-btn{display:none}
 #message-input{flex:1;padding:12px 16px;background:var(--bg);border:1px solid var(--border);border-radius:var(--r);color:var(--text);font-family:var(--sans);font-size:14px;resize:none;outline:none;min-height:46px;max-height:120px;line-height:1.5;transition:border-color .2s}
 #message-input:focus{border-color:var(--accent)}
 #message-input::placeholder{color:var(--muted)}
+.input-row textarea{min-width:0}
+#voice-btn{width:46px;height:46px;background:var(--bg);border:1px solid var(--border);border-radius:var(--r);color:var(--text);cursor:pointer;flex-shrink:0}
+#voice-btn:hover:not(:disabled),#voice-btn.recording{border-color:var(--accent);color:var(--accent)}
+#voice-btn:disabled{opacity:.45;cursor:default}
+#voice-btn svg{width:20px;height:20px;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round}
+#voice-status{font-size:12px;color:var(--text);max-width:800px;margin:6px auto 0}
+#voice-status:empty{margin:0}
 #send-btn{width:46px;height:46px;background:var(--accent);border:none;border-radius:var(--r);cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .2s}
 #send-btn:hover{background:#c93d22}
 #send-btn:disabled{background:var(--surface2);cursor:default}
@@ -239,24 +246,42 @@ body.busy .edit-btn{display:none}
       <div class="input-row">
         <textarea id="message-input" placeholder="Ask about products, delivery, or place an order…" rows="1"
           onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
+        <button id="voice-btn" type="button" hidden aria-label="Record voice command" aria-pressed="false" aria-describedby="voice-status">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/></svg>
+        </button>
         <button id="send-btn" onclick="onSendClick()" title="Send">
           <svg viewBox="0 0 24 24"><path d="M2 21l21-9L2 3v7l15 2-15 2z"/></svg>
         </button>
       </div>
+      <div id="voice-status" role="status"></div>
       <div id="rate-bar"></div>
     </div>
   </div>
 </div>
 <div id="toast"></div>
 
+<script src="voice.js"></script>
 <script>
-const API = 'http://localhost:8000';
+const API = location.protocol === 'file:' ? 'http://localhost:8000' : '';
 let _currentProduct = null;
 let _currentChatId  = null;     // = the LangGraph thread; new per chat
 let _busy = false;              // a request is in flight
 let _pendingCheckout = null;
 let _refreshT = null;
 let _toastT = null;
+const voiceInput = createVoiceInput({
+  api: API,
+  button: document.getElementById('voice-btn'),
+  status: document.getElementById('voice-status'),
+  headers: authHeaders,
+  onTranscript(text) {
+    const input = document.getElementById('message-input');
+    input.value = [input.value.trimEnd(), text].filter(Boolean).join(' ');
+    autoResize(input);
+    input.focus();
+  },
+  onError: toast,
+});
 
 // ── Token management ───────────────────────────────────────────────────────
 function getToken() { return localStorage.getItem('kapruka_token'); }
@@ -290,6 +315,7 @@ function welcomeHTML() {
 
 function startNewChat() {
   if (_busy) return;
+  voiceInput.cancel();
   _currentChatId = crypto.randomUUID();      // new chat_id -> new thread
   _pendingCheckout = null;
   syncCheckoutControls();
@@ -345,8 +371,14 @@ async function login() {
 }
 
 function logout() {
+  voiceInput.setEnabled(false);
   clearAuth();
   _currentChatId = null;
+  _pendingCheckout = null;
+  syncCheckoutControls();
+  const input = document.getElementById('message-input');
+  input.value = '';
+  autoResize(input);
   document.getElementById('thread-list').innerHTML = '<div class="sb-empty">No chats yet.</div>';
   document.getElementById('chat-area').innerHTML = welcomeHTML();
   document.getElementById('auth-overlay').style.display = 'flex';
@@ -360,6 +392,11 @@ function showApp() {
   const initial = user?.name?.[0]?.toUpperCase() || user?.email?.[0]?.toUpperCase() || 'U';
   document.getElementById('user-avatar').textContent = initial;
   document.getElementById('user-email-display').textContent = user?.email || '';
+  const token = getToken();
+  fetch(`${API}/api/voice/status`)
+    .then(response => response.json())
+    .then(data => { if (token === getToken()) voiceInput.setEnabled(data.enabled === true); })
+    .catch(() => {});
   refreshThreads();
   document.getElementById('message-input').focus();
 }
@@ -481,6 +518,7 @@ function syncCheckoutControls() {
   const reviewing = _pendingCheckout?.stage === 'review';
   document.getElementById('message-input').disabled = reviewing;
   document.getElementById('send-btn').disabled = reviewing || (_busy && Boolean(_pendingCheckout));
+  voiceInput.setBlocked(_busy || reviewing);
   document.querySelectorAll('.checkout-actions button').forEach(button => {
     button.disabled = _busy;
   });
@@ -659,6 +697,7 @@ function highlightActiveThread() {
 async function openThread(chatId) {
   if (_busy) { toast('Wait for the reply, or press Stop.'); return; }
   if (chatId === _currentChatId) { closeSidebar(); return; }
+  voiceInput.cancel();
   const ok = await loadConversation(chatId);
   if (!ok) toast('Could not open that chat.');
   closeSidebar();
@@ -670,8 +709,10 @@ async function loadConversation(chatId) {
   try {
     const res = await fetch(`${API}/api/threads/${chatId}/messages`, { headers: authHeaders() });
     if (!res.ok) return false;
+    const data = await res.json();
+    voiceInput.cancel();
     _currentChatId = chatId;
-    renderConversation(await res.json());
+    renderConversation(data);
     highlightActiveThread();
     return true;
   } catch { return false; }

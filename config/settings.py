@@ -9,6 +9,12 @@ class Settings(BaseSettings):
     groq_orchestrator_model: str = "openai/gpt-oss-120b"
     groq_agent_model: str = "openai/gpt-oss-20b"
     groq_max_tokens: int = 1024
+    groq_stt_model: str = "whisper-large-v3-turbo"
+
+    # LiveKit voice input
+    livekit_url: str = ""
+    livekit_api_key: str = ""
+    livekit_api_secret: str = ""
 
     # OpenRouter
     openrouter_api_key: str
@@ -47,13 +53,17 @@ class Settings(BaseSettings):
     max_semantic_profile_tokens: int = 300
 
     # Langfuse
-    langfuse_public_key: str = "pk-lf-936d32c2-919d-4135-bd2d-32c83e7b597a"
-    langfuse_secret_key: str = "sk-lf-481f22fa-d5a9-4fcc-9144-6593362c26e9"
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
     langfuse_host: str = "https://cloud.langfuse.com"
 
     @property
     def is_dev(self) -> bool:
         return self.env == "development"
+
+    @property
+    def voice_enabled(self) -> bool:
+        return bool(self.livekit_url and self.livekit_api_key and self.livekit_api_secret)
 
 
 settings = Settings()
