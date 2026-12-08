@@ -19,6 +19,16 @@ _DELIVERY_QUESTIONS = [
     r"\bdelivery (?:available|possible|feasibility)\b",
 ]
 
+_SINHALA_DELIVERY_TERMS = re.compile(
+    r"යවන්න|එවන්න|ගෙනෙන්න|බෙදා\s*(?:හරින්න|හැරීම්?)|ඩ[ිෙ]ලිවරි|\bdeliver(?:y)?\b"
+)
+_SINHALA_AVAILABILITY_QUESTION = re.compile(
+    r"පු[ළල]ුවන්\s*ද|හැකි\s*ද|තියෙනව(?:ා)?\s*ද|තියේ\s*ද|කරනව(?:ා)?\s*ද"
+)
+_SINHALA_DELIVERY_VERB_QUESTION = re.compile(
+    r"(?:යව|එව|බෙදා\s*හරි)නව(?:ා)?\s*ද|(?:යව|එව)යි\s*ද"
+)
+
 _RULES = [
     (INTENT_TRACK,    [r"track", r"where is my order", r"order status", r"order number"]),
     (INTENT_ORDER,    [r"place.*order", r"confirm.*order", r"checkout", r"buy.*now",
@@ -69,6 +79,10 @@ def classify_intent(message: str) -> tuple[str | None, bool]:
     msg = message.strip().lower()
 
     if any(re.search(pattern, msg) for pattern in _DELIVERY_QUESTIONS):
+        return INTENT_DELIVERY, True
+    if _SINHALA_DELIVERY_VERB_QUESTION.search(msg) or (
+        _SINHALA_DELIVERY_TERMS.search(msg) and _SINHALA_AVAILABILITY_QUESTION.search(msg)
+    ):
         return INTENT_DELIVERY, True
 
     # Short messages defer to LLM

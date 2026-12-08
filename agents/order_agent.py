@@ -7,7 +7,7 @@ from config.settings import settings
 from prompts.order_prompt import build_order_prompt
 from kapruka_mcp.tools.track_order import track_order
 from utils.logger import get_logger
-from utils.reply_language import is_sinhala, sinhala_reply_instruction
+from utils.reply_language import is_sinhala, reply_style_instruction
 
 log = get_logger("OrderAgent")
 groq = AsyncGroq(api_key=settings.groq_api_key)
@@ -95,7 +95,7 @@ async def run_order_agent(
     system = f"""Help the customer track an existing Kapruka order.
 Use kapruka_track_order when the order number is known. Otherwise ask for it.
 Base any status you report on the tracking tool's response.
-{memory_context}""" + sinhala_reply_instruction(sinhala)
+{memory_context}""" + reply_style_instruction(sinhala)
 
     # Clean history to avoid function_call=null errors
     clean_history = _clean_history_for_groq(conversation_history)

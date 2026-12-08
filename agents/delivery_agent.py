@@ -7,7 +7,7 @@ from prompts.delivery_prompts import build_delivery_prompt, sri_lanka_today
 from kapruka_mcp.tools.list_delivery_cities import city_options, list_delivery_cities
 from kapruka_mcp.tools.check_delivery import check_delivery
 from utils.logger import get_logger
-from utils.reply_language import is_sinhala, sinhala_reply_instruction
+from utils.reply_language import is_sinhala, reply_style_instruction
 
 log = get_logger("DeliveryAgent")
 groq = AsyncGroq(api_key=settings.groq_api_key)
@@ -156,7 +156,7 @@ async def run_delivery_agent(
         if direct_reply is not None:
             return direct_reply
 
-    system = build_delivery_prompt(memory_context) + sinhala_reply_instruction(sinhala)
+    system = build_delivery_prompt(memory_context) + reply_style_instruction(sinhala)
     messages = [
         {"role": turn["role"], "content": turn.get("content") or ""}
         for turn in conversation_history if turn.get("role") in {"user", "assistant"}

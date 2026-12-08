@@ -2,7 +2,7 @@ import json
 from groq import AsyncGroq, BadRequestError
 from config.settings import settings
 from prompts.discovery_prompts import build_discovery_prompt
-from utils.reply_language import is_sinhala, sinhala_reply_instruction
+from utils.reply_language import is_sinhala, reply_style_instruction
 from kapruka_mcp.tools.search_products import search_products
 from kapruka_mcp.tools.get_product import get_product
 from kapruka_mcp.tools.list_categories import list_categories
@@ -129,7 +129,7 @@ async def run_discovery_agent(
     """
     log.info(f"Discovery agent invoked: {user_message[:60]}")
     sinhala = is_sinhala(user_message)
-    system = build_discovery_prompt(memory_context) + sinhala_reply_instruction(sinhala)
+    system = build_discovery_prompt(memory_context) + reply_style_instruction(sinhala)
     messages = [*conversation_history, {"role": "user", "content": user_message}]
 
     MAX_TOOL_LOOPS = 5
@@ -263,12 +263,12 @@ async def run_discovery_agent(
             seen.add(pid)
             unique_products.append(p)
 
-    if sinhala and not is_sinhala(final_reply or ""):
-        final_reply = (
-            "ඔබට බලන්න පුළුවන් නිෂ්පාදන කිහිපයක් මෙන්න."
-            if unique_products
-            else "ගැළපෙන නිෂ්පාදන පෙන්වීමට නොහැකි වුණා. කරුණාකර වෙනත් සෙවුමක් උත්සාහ කරන්න."
-        )
+    if sinhala and unique_products:
+        # The cards carry the search results. Keep their intro conversational
+        # even when the model's summary uses formal Sinhala.
+        final_reply = "මේ ටික බලන්නකෝ. හිතට අල්ලන එකක් තියෙනවද?"
+    elif sinhala and not is_sinhala(final_reply or ""):
+        final_reply = "ගැළපෙන දෙයක් හම්බ වුණේ නැහැ. වෙන වචන ටිකකින් හොයලා බලමුද?"
 
     # ── Fetch images in code — don't rely on LLM ────────────────────────
     if unique_products:

@@ -21,7 +21,7 @@ from memory.short_term import add_turn_and_persist
 from prompts.orchestator_prompt import build_orchestrator_prompt
 from prompts.memory_extraction_prompt import build_memory_extraction_prompt
 from utils.logger import get_logger
-from utils.reply_language import is_sinhala, sinhala_reply_instruction
+from utils.reply_language import is_sinhala, reply_style_instruction
 from utils.tracer import trace
 
 log = get_logger("Orchestrator")
@@ -66,6 +66,9 @@ async def _classify_with_llm(message: str, span) -> str:
                     "Classify the request, which may be in Sinhala, English, or both.\n"
                     "Return one English label only, with no explanation or punctuation:\n"
                     "browse | search | product | delivery | order | track | memory | chitchat\n"
+                    "Questions about whether or when something can be delivered are delivery, "
+                    "even when the customer mentions a product. "
+                    "Requests to show matching products are search.\n"
                     "Reply with exactly one of those words."
                 )},
                 {"role": "user", "content": message},
@@ -99,7 +102,7 @@ async def direct_reply(history: list[dict], user_message: str,
         max_tokens=settings.groq_max_tokens,
         messages=[
             {"role": "system", "content": (
-                build_orchestrator_prompt(memory_context) + sinhala_reply_instruction(sinhala)
+                build_orchestrator_prompt(memory_context) + reply_style_instruction(sinhala)
             )},
             *history,
             {"role": "user", "content": user_message},
@@ -112,7 +115,7 @@ async def direct_reply(history: list[dict], user_message: str,
             "output": response.usage.completion_tokens,
         })
     if sinhala:
-        return reply if is_sinhala(reply) else "කරුණාකර ඔබේ ප්‍රශ්නය වෙනත් විදිහකට අහන්න පුළුවන්ද?"
+        return reply if is_sinhala(reply) else "මට හරියට තේරුණේ නැහැ. වෙන විදිහකට අහලා බලමුද?"
     return reply or "Sorry, I didn't catch that - could you rephrase?"
 
 
