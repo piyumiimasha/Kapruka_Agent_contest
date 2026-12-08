@@ -5,10 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
 
 from agents import delivery_agent
+from graph.builder import build_graph
 from graph.nodes import classify
 from utils.intent_classifier import classify_intent
+from utils.reply_language import is_sinhala
 
 
 def tool_reply(name, **arguments):
@@ -132,6 +135,19 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Next available date: 2035-12-05.", reply)
         self.assertNotIn("scheduled", reply)
 
+    async def test_sinhala_delivery_question_gets_a_sinhala_answer_with_the_checked_date(self):
+        self.lookup_then_check()
+        self.delivery_check.return_value = {
+            "city": "Kandy", "checked_date": "2035-12-05", "available": False,
+            "next_available_date": "2035-12-06",
+        }
+        reply = await delivery_agent.run_delivery_agent("මහනුවරට කේක් එකක් බෙදාහරින්න පුළුවන්ද?", [], "")
+        self.assertTrue(is_sinhala(reply))
+        self.assertIn("Kandy", reply)
+        self.assertIn("2035-12-05", reply)
+        self.assertIn("2035-12-06", reply)
+        self.assertIn("සිංහල", self.completions.await_args_list[0].kwargs["messages"][0]["content"])
+
     async def test_product_scope_is_required_for_a_product_specific_answer(self):
         self.lookup_then_check(product_id="UNKNOWN123")
         self.delivery_check.return_value = {
@@ -149,8 +165,61 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await classify(state, {}), {"intent": "delivery"})
         fallback.assert_not_awaited()
 
+    async def test_sinhala_cake_delivery_routes_to_delivery_and_checks_area_on_followup(self):
+        question = "හෙට කොළඹට කේක් එකක් යවන්න පුළුවන්ද?"
+        self.city_lookup.side_effect = [
+            {"text": "- **Colombo 02**\n- **Colombo 03**"},
+            {"text": "- **Colombo 03**"},
+        ]
+        self.completions.side_effect = [
+            tool_reply("kapruka_list_delivery_cities", query="Colombo"),
+            tool_reply("kapruka_list_delivery_cities", query="Colombo 03"),
+            tool_reply("kapruka_check_delivery", city="Colombo 03", delivery_date="2035-12-05"),
+        ]
+        self.delivery_check.return_value = {
+            "city": "Colombo 03", "checked_date": "2035-12-05", "available": True,
+        }
+        config = {"configurable": {"thread_id": "sinhala-delivery"}}
+        with (
+            patch("graph.nodes.load_user_context", new_callable=AsyncMock, return_value=({}, {})),
+            patch("graph.nodes.build_memory_context", new_callable=AsyncMock, return_value=""),
+            patch("graph.nodes._classify_with_llm", new_callable=AsyncMock) as fallback,
+        ):
+            graph = build_graph(InMemorySaver())
+            initial = await graph.ainvoke({
+                "messages": [HumanMessage(content=question)], "user_id": "test-user",
+            }, config)
+            self.assertEqual(initial["agent"], "delivery")
+            reply = initial["messages"][-1].content
+            self.assertIn("Colombo 02, Colombo 03", reply)
+            self.assertTrue(is_sinhala(reply) and reply.endswith("?"))
+            self.delivery_check.assert_not_awaited()
+
+            followup = await graph.ainvoke({"messages": [HumanMessage(content="කොළඹ 03.")]}, config)
+            self.assertEqual(followup["agent"], "delivery")
+            self.assertTrue(is_sinhala(followup["messages"][-1].content))
+            self.assertIn("2035-12-05", followup["messages"][-1].content)
+            self.delivery_check.assert_awaited_once_with(
+                city="Colombo 03", delivery_date="2035-12-05", response_format="json",
+            )
+            history = self.completions.await_args_list[1].kwargs["messages"]
+            self.assertIn({"role": "user", "content": question}, history)
+            fallback.assert_not_awaited()
+
     def test_delivery_question_takes_precedence_over_product_and_date(self):
         self.assertEqual(classify_intent("Can you deliver flowers to Kandy tomorrow?"), ("delivery", True))
+
+    def test_sinhala_delivery_wording_and_product_search_are_distinguished(self):
+        for question in (
+            "මහනුවරට බෙදා හරිනවද?",
+            "හෙට නුගේගොඩට මල් එවන්න පුලුවන් ද?",
+            "හෙට Colombo වලට cake delivery පුළුවන්ද?",
+            "ගාල්ලට ඩිලිවරි තියෙනවද?",
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(classify_intent(question), ("delivery", True))
+        search = "හෙට කොළඹට යවන්න chocolate cake මොනවද තියෙන්නේ?"
+        self.assertEqual(classify_intent(search), ("search", True))
 
     def test_tracking_delivery_for_an_existing_order_is_still_tracking(self):
         self.assertEqual(classify_intent("Can you track delivery for my order?"), ("track", True))

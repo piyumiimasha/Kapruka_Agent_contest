@@ -2,6 +2,7 @@ import json
 from groq import AsyncGroq, BadRequestError
 from config.settings import settings
 from prompts.discovery_prompts import build_discovery_prompt
+from utils.reply_language import is_sinhala, reply_style_instruction
 from kapruka_mcp.tools.search_products import search_products
 from kapruka_mcp.tools.get_product import get_product
 from kapruka_mcp.tools.list_categories import list_categories
@@ -15,8 +16,8 @@ TOOLS = [
     {"type": "function", "function": {
         "name": "kapruka_search_products",
         "description": "Search the Kapruka product catalog by keyword, category, price range, stock status.",
-        "parameters": {"type": "object", "properties": {
-            "q":             {"type": "string"},
+        "parameters": {"type": "object", "required": ["q"], "properties": {
+            "q":             {"type": "string", "minLength": 3},
             "category":      {"type": "string"},
             "min_price":     {"type": "number"},
             "max_price":     {"type": "number"},
@@ -127,7 +128,8 @@ async def run_discovery_agent(
         {"reply": str, "products": list[dict]}
     """
     log.info(f"Discovery agent invoked: {user_message[:60]}")
-    system   = build_discovery_prompt(memory_context)
+    sinhala = is_sinhala(user_message)
+    system = build_discovery_prompt(memory_context) + reply_style_instruction(sinhala)
     messages = [*conversation_history, {"role": "user", "content": user_message}]
 
     MAX_TOOL_LOOPS = 5
@@ -260,6 +262,13 @@ async def run_discovery_agent(
         if pid and pid not in seen:
             seen.add(pid)
             unique_products.append(p)
+
+    if sinhala and unique_products:
+        # The cards carry the search results. Keep their intro conversational
+        # even when the model's summary uses formal Sinhala.
+        final_reply = "මේ ටික බලන්නකෝ. හිතට අල්ලන එකක් තියෙනවද?"
+    elif sinhala and not is_sinhala(final_reply or ""):
+        final_reply = "ගැළපෙන දෙයක් හම්බ වුණේ නැහැ. වෙන වචන ටිකකින් හොයලා බලමුද?"
 
     # ── Fetch images in code — don't rely on LLM ────────────────────────
     if unique_products:

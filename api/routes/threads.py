@@ -33,7 +33,7 @@ async def thread_messages(chat_id: str, request: Request, response: Response):
     snap = await thread_state(request.app.state.graph, session_id)
     messages = list((snap.values or {}).get("messages", []))
     if "place_order" in snap.next and not is_running(session_id):
-        messages.extend(unknown_order()["messages"])
+        messages.extend(unknown_order(snap.values.get("checkout_sinhala", False))["messages"])
     return {"chat_id": chat_id,
             "messages": serialize_messages(messages),
             "pending_checkout": pending_checkout(snap)}
