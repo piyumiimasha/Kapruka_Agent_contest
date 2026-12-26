@@ -1,26 +1,20 @@
 import base64
-import os
-from config.settings import settings
-from utils.logger import get_logger
-
-log = get_logger("Tracer")
-
-# Set env vars before any langfuse import
-os.environ["LANGFUSE_PUBLIC_KEY"] = settings.langfuse_public_key
-os.environ["LANGFUSE_SECRET_KEY"] = settings.langfuse_secret_key
-os.environ["LANGFUSE_HOST"]       = settings.langfuse_host
 
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry import trace as otel_trace
 
+from config.settings import settings
+from utils.logger import get_logger
+
+log = get_logger("Tracer")
 _initialized = False
 
 
 def _init():
     global _initialized
-    if _initialized:
+    if _initialized or not (settings.langfuse_public_key and settings.langfuse_secret_key):
         return
 
     # Langfuse v4 receives traces via its OTLP endpoint
