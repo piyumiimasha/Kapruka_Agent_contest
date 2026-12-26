@@ -268,6 +268,7 @@ body.busy .edit-btn { display: none; }
 .input-row:focus-within { border-color: #b8745b; }
 #message-input { flex: 1; min-width: 0; min-height: 42px; max-height: 120px; padding: 10px 11px; border: 0; outline: 0; resize: none; background: transparent; color: var(--ink); line-height: 22px; }
 #message-input:disabled { color: var(--muted); }
+#voice-language { height: 42px; padding: 0 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); color: var(--ink); font: 14px var(--sans); }
 #voice-btn { border-color: #eadacd; background: #fbf2eb; color: #88472f; }
 #voice-btn:hover:not(:disabled), #voice-btn.recording { border-color: #c3917c; background: #f7e7dc; color: var(--accent-hover); }
 #voice-btn.recording { box-shadow: inset 0 0 0 1px #c3917c; }

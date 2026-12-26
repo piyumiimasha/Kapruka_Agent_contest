@@ -1,6 +1,8 @@
 import asyncio
 import json
+import unicodedata
 from datetime import timedelta
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
@@ -22,6 +24,7 @@ ROOM_TTL = 60
 MAX_CLIP_BYTES = 1024 * 1024
 MAX_ROOMS = 16
 AUDIO_FORMATS = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "mp4"}
+VoiceLanguage = Literal["si", "en", "auto"]
 
 _sessions: dict[str, asyncio.Task] = {}
 
@@ -32,7 +35,7 @@ async def voice_status():
 
 
 @router.post("/session")
-async def create_voice_session(request: Request):
+async def create_voice_session(request: Request, language: VoiceLanguage = "si"):
     if not settings.voice_enabled:
         raise HTTPException(503, "Voice input is not configured.")
     session_id = read_session_id(request)
@@ -58,7 +61,9 @@ async def create_voice_session(request: Request):
 
     ready = asyncio.get_running_loop().create_future()
     room = rtc.Room()
-    task = asyncio.create_task(_serve_room(room, server_token, rtc.RoomOptions(auto_subscribe=False), ready))
+    task = asyncio.create_task(
+        _serve_room(room, server_token, rtc.RoomOptions(auto_subscribe=False), ready, language)
+    )
     _sessions[session_id] = task
 
     def release(finished):
@@ -88,7 +93,7 @@ async def close_voice_sessions():
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _serve_room(room, token, options, ready):
+async def _serve_room(room, token, options, ready, language: VoiceLanguage):
     clip = asyncio.get_running_loop().create_future()
     task = asyncio.current_task()
     closing = False
@@ -115,7 +120,7 @@ async def _serve_room(room, token, options, ready):
 
         async with asyncio.timeout(ROOM_TTL):
             reader = await clip
-            result = await _transcribe_clip(reader)
+            result = await _transcribe_clip(reader, language)
             await room.local_participant.send_text(
                 json.dumps(result, ensure_ascii=False), topic=RESULT_TOPIC,
                 destination_identities=[BROWSER_IDENTITY], compress=False,
@@ -134,7 +139,7 @@ async def _serve_room(room, token, options, ready):
         await room.disconnect()
 
 
-async def _transcribe_clip(reader):
+async def _transcribe_clip(reader, language: VoiceLanguage):
     mime_type = reader.info.mime_type.split(";", 1)[0].strip().lower()
     extension = AUDIO_FORMATS.get(mime_type)
     if extension is None:
@@ -156,16 +161,27 @@ async def _transcribe_clip(reader):
     if len(audio) != expected_size:
         return {"error": "The recording did not transfer correctly. Try again."}
 
+    options = {} if language == "auto" else {"language": language}
+    if language == "si":
+        options["prompt"] = "කප්රුක, තෑගි, මල්, කේක්, රුපියල්, ඇණවුම්, බෙදාහැරීම."
+
     try:
         async with AsyncGroq(api_key=settings.groq_api_key, timeout=20, max_retries=0) as groq:
             transcription = await groq.audio.transcriptions.create(
                 file=(f"command.{extension}", bytes(audio), mime_type),
                 model=settings.groq_stt_model,
                 temperature=0,
+                **options,
             )
     except Exception as exc:
         log.warning(f"Voice transcription failed: {type(exc).__name__}")
         return {"error": "Could not transcribe the recording. Try again."}
 
     text = transcription.text.strip()
+    # Allow English product names and order IDs alongside Sinhala.
+    if language == "si" and any(
+        char.isalpha() and not unicodedata.name(char, "").startswith(("SINHALA ", "LATIN "))
+        for char in text
+    ):
+        return {"error": "Could not recognize Sinhala. Try again or change the microphone language."}
     return {"text": text} if text else {"error": "No speech detected. Try again."}
